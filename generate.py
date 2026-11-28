@@ -1,0 +1,247 @@
+"""
+AH-PoC  B. 생성 모듈
+
+검색 결과(청크)를 근거로 Gemini가 답변을 생성한다.
+근거가 부족하면 답변을 보류하고, LLM 단독 vs RAG 정답률을 비교한다.
+
+사용법 (Colab):
+    import generate
+    GEMINI_API_KEY = "..."                    # 노트북 셀에 키 입력 (이 파일에는 쓰지 말 것: 공개 저장소에 올라감)
+    generate.setup(api_key=GEMINI_API_KEY)                            # 가짜 검색으로 먼저 개발
+    generate.setup(api_key=GEMINI_API_KEY, search_fn=search.search)   # 실제 검색
+
+    generate.answer("당뇨병 초기 증상은?")              # RAG
+    generate.answer("당뇨병 초기 증상은?", mode="llm")  # LLM 단독
+
+    generate.evaluate("/content/data/validation_qa.jsonl", n=20,
+                      out_path="/content/drive/MyDrive/AH-PoC/eval_b.jsonl")
+
+반환 형식 (계획서 §6):
+    answer() → {"answer", "sources", "insufficient"}
+    - sources: search() 결과 청크에 번호 "n"(1부터)과 "cited"(답변에서 인용됐는지)를 붙인 것
+               C 역할이 이 청크로 evidence_type()을 계산하고 화면에 표시한다
+"""
+
+import json
+import os
+import random
+import re
+import time
+
+# ---------------------------------------------------------------------------
+# 설정
+# ---------------------------------------------------------------------------
+MODEL = "gemini-3.5-flash-lite"
+K = 5
+MIN_SCORE = 0.55        # 상위 k개 중 최고 코사인 점수가 이보다 낮으면 답변 보류 (임시값, 보정 필요)
+SLEEP = 4               # 평가 시 호출 간격(초). 무료 한도(분당 호출 수)에 걸리면 늘린다
+INSUFFICIENT = "제공된 자료에서 확인할 수 없습니다."
+
+SYS_RAG = f"""당신은 일반인에게 의학 정보를 설명하는 도우미입니다.
+규칙:
+1. 아래 [자료]에 있는 내용만 근거로 답합니다. 자료에 없는 내용은 추측하지 않습니다.
+2. 근거로 쓴 문장 끝에 자료 번호를 [1], [2]처럼 붙입니다.
+3. 자료로 질문에 답할 수 없으면 다른 말 없이 정확히 "{INSUFFICIENT}"라고만 답합니다.
+4. 영문 자료도 한국어로 풀어서 설명합니다.
+5. 진단을 내리거나 약 용량을 처방하지 않고, 필요하면 진료를 권합니다.
+6. 5문장 이내로 쉽게 답합니다."""
+
+SYS_LLM = """당신은 일반인에게 의학 정보를 설명하는 도우미입니다.
+진단을 내리거나 약 용량을 처방하지 않고, 필요하면 진료를 권합니다.
+5문장 이내로 쉽게 답합니다."""
+
+SYS_MCQ = """다음은 의학 객관식 문제입니다. [자료]가 주어지면 참고하되, 최종 판단은 스스로 합니다.
+설명 없이 마지막 줄에 "정답: 번호" 형식으로만 답합니다."""
+
+# ---------------------------------------------------------------------------
+# 전역 상태
+# ---------------------------------------------------------------------------
+_client = None
+_search_fn = None
+_search_kind = "fake"   # "real" | "fake" — 평가 결과에 기록해 가짜 검색 결과가 섞이지 않게 한다
+
+
+def _log(msg):
+    print(f"[generate] {msg}", flush=True)
+
+
+def _fake_search(question, k=5):
+    """A의 search()가 준비되기 전 개발용. 반환 형식만 실제와 같다."""
+    fake = [
+        {"text": "당뇨병의 대표적인 초기 증상은 다음(多飮), 다뇨(多尿), 다식(多食)이며, "
+                 "체중 감소와 피로감이 동반될 수 있습니다.",
+         "src": "대한의학회", "lang": "ko", "score": 0.71, "c_id": "fake_1", "ds": "esstl"},
+        {"text": "Common symptoms of type 2 diabetes include increased thirst, frequent "
+                 "urination, blurred vision and slow-healing sores.",
+         "src": "medlineplus", "lang": "en", "score": 0.66, "c_id": "fake_2", "ds": "prof"},
+        {"text": "고혈압 환자는 하루 소금 섭취를 6g 이하로 제한하는 것이 권장됩니다.",
+         "src": "guide_kr", "lang": "ko", "score": 0.40, "c_id": "fake_3", "ds": "esstl"},
+    ]
+    return fake[:k]
+
+
+def setup(api_key=None, search_fn=None, model=None):
+    """
+    api_key   : 노트북에서 직접 넘기는 키. 생략하면 환경변수 → Colab Secrets 순으로 GEMINI_API_KEY를 찾음
+    search_fn : search.search 를 넘기면 실제 검색, 생략하면 가짜 검색
+    """
+    global _client, _search_fn, _search_kind, MODEL
+    from google import genai
+
+    if api_key is None:
+        api_key = os.environ.get("GEMINI_API_KEY")
+    if api_key is None:
+        from google.colab import userdata          # Secrets는 선택 사항
+        api_key = userdata.get("GEMINI_API_KEY")
+    _client = genai.Client(api_key=api_key)
+    _search_fn = search_fn or _fake_search
+    _search_kind = "real" if search_fn else "fake"
+    if model:
+        MODEL = model
+    _log(f"모델 {MODEL}, 검색 {'실제' if search_fn else '가짜'}")
+    if not search_fn:
+        _log("※ 가짜 검색입니다. RAG 평가 전에 setup(search_fn=search.search)로 바꾸세요")
+
+
+# ---------------------------------------------------------------------------
+# Gemini 호출 (429 한도 초과 / 503 과부하 시 재시도)
+# ---------------------------------------------------------------------------
+def _call(prompt, system, retries=5):
+    from google.genai import types
+
+    cfg = types.GenerateContentConfig(system_instruction=system, temperature=0)
+    for i in range(retries):
+        try:
+            r = _client.models.generate_content(model=MODEL, contents=prompt, config=cfg)
+            return (r.text or "").strip()
+        except Exception as e:
+            msg = str(e)
+            retry = any(c in msg for c in ("429", "500", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE"))
+            if not retry or i == retries - 1:
+                raise
+            wait = 5 * 2 ** i
+            _log(f"호출 실패 ({msg[:60]}...) → {wait}초 후 재시도")
+            time.sleep(wait)
+
+
+def _format_chunks(chunks, max_chars=1500):
+    return "\n\n".join(f"[{n}] (출처: {c['src']})\n{c['text'][:max_chars]}"
+                       for n, c in enumerate(chunks, 1))
+
+
+# ---------------------------------------------------------------------------
+# 답변 생성
+# ---------------------------------------------------------------------------
+def answer(question, mode="rag", k=K):
+    """mode: "rag" | "llm" → {"answer", "sources", "insufficient"}"""
+    if _client is None:
+        raise RuntimeError("먼저 generate.setup()을 실행하세요")
+
+    if mode == "llm":
+        return {"answer": _call(question, SYS_LLM), "sources": [], "insufficient": False}
+
+    chunks = _search_fn(question, k=k)
+    # 하이브리드는 RRF 순서라 1위가 최고 점수가 아닐 수 있으므로 max를 쓴다
+    top = max((c["score"] for c in chunks), default=0.0)
+    sources = [dict(c, n=n, cited=False) for n, c in enumerate(chunks, 1)]
+
+    if top < MIN_SCORE:                                   # 1차: 검색 점수로 보류
+        return {"answer": INSUFFICIENT, "sources": sources, "insufficient": True,
+                "reason": f"max score {top:.3f} < {MIN_SCORE}"}
+
+    prompt = f"[자료]\n{_format_chunks(chunks)}\n\n[질문]\n{question}"
+    text = _call(prompt, SYS_RAG)
+    insufficient = INSUFFICIENT.rstrip(".") in text       # 2차: Gemini가 보류
+
+    # [1], [1, 2], [1,3] 모두 인식
+    cited = {int(x) for grp in re.findall(r"\[([\d,\s]+)\]", text) for x in re.findall(r"\d+", grp)}
+    for s in sources:
+        s["cited"] = s["n"] in cited
+    return {"answer": text, "sources": sources, "insufficient": insufficient}
+
+
+# ---------------------------------------------------------------------------
+# 객관식 평가: LLM 단독 vs RAG
+# ---------------------------------------------------------------------------
+_CIRCLED = {"①": 1, "②": 2, "③": 3, "④": 4, "⑤": 5}
+
+
+def parse_choice(text):
+    """'정답: 3', '③', '3) ...', '3번' 등에서 보기 번호를 뽑는다. 실패하면 None"""
+    if not text:
+        return None
+    text = str(text).strip()
+    m = re.search(r"정답\s*(?:은|는)?\s*[:：]?\s*([1-5①-⑤])", text)
+    if not m:
+        m = re.match(r"\s*([1-5①-⑤])(?:\s*[\)\.번]|\s|$)", text)
+    if not m:
+        return None
+    g = m.group(1)
+    return _CIRCLED.get(g) or int(g)
+
+
+def _stem(question):
+    """검색용: 문제에서 보기 부분을 떼어 낸다 (보기가 검색을 흐리지 않도록)"""
+    m = re.search(r"\n\s*(?:①|1\s*[\)\.])", question)
+    return question[:m.start()] if m else question
+
+
+def answer_mcq(question, mode="rag", k=K):
+    """→ (예측 번호, 원문, 검색 최고 점수 또는 None)"""
+    top = None
+    if mode == "rag":
+        chunks = _search_fn(_stem(question)[:500], k=k)
+        top = max((c["score"] for c in chunks), default=0.0)
+        prompt = f"[자료]\n{_format_chunks(chunks, 1000)}\n\n[문제]\n{question}"
+    else:
+        prompt = f"[문제]\n{question}"
+    raw = _call(prompt, SYS_MCQ)
+    return parse_choice(raw), raw, top
+
+
+def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
+    """객관식(q_type 1) n문항을 뽑아 모드별 정답률 계산. out_path가 있으면 이어서 실행 가능"""
+    qa = [json.loads(l) for l in open(qa_path, encoding="utf-8")]
+    mcq = [d for d in qa if str(d["q_type"]) == "1"]
+    random.seed(seed)
+    sample = random.sample(mcq, min(n, len(mcq)))
+
+    done = {}
+    if out_path and os.path.exists(out_path):
+        for l in open(out_path, encoding="utf-8"):
+            r = json.loads(l)
+            # 가짜 검색으로 낸 RAG 결과는 재사용하지 않는다 (예전 파일에는 search 필드가 없음 → 가짜로 간주)
+            if r["mode"] == "rag" and r.get("search", "fake") != _search_kind:
+                continue
+            done[(r["qa_id"], r["mode"])] = r
+
+    rows = []
+    for i, d in enumerate(sample, 1):
+        gold = parse_choice(d["answer"])
+        for mode in modes:
+            key = (d["qa_id"], mode)
+            if key in done:
+                rows.append(done[key])
+                continue
+            pred, raw, top = answer_mcq(d["question"], mode)
+            r = {"qa_id": d["qa_id"], "ds": d["ds"], "domain": d["domain"], "mode": mode,
+                 "gold": gold, "pred": pred, "correct": gold is not None and pred == gold,
+                 "search": _search_kind if mode == "rag" else None,
+                 "top_score": top,          # MIN_SCORE 보정용
+                 "raw": raw}
+            rows.append(r)
+            if out_path:
+                with open(out_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            time.sleep(SLEEP)
+        _log(f"{i}/{len(sample)}")
+
+    print(f"\n객관식 {len(sample)}문항 (정답 파싱 실패 {sum(parse_choice(d['answer']) is None for d in sample)}개)")
+    if "rag" in modes and _search_kind == "fake":
+        print("  ※ RAG는 가짜 검색 결과입니다 — 정답률을 해석하지 마세요")
+    for mode in modes:
+        rs = [r for r in rows if r["mode"] == mode]
+        acc = sum(r["correct"] for r in rs) / max(len(rs), 1)
+        miss = sum(r["pred"] is None for r in rs)
+        print(f"  {mode:4s} 정답률 {acc:.1%}  (답 번호 파싱 실패 {miss}개)")
+    return rows
