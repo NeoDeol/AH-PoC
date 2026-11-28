@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import { marked } from 'marked';
 import ahPocLogo from './Ah_poc_logo.png';
 import settingsLogo from './setting_logo.png';
+import botProfile from './botprofile.png';
 import './App.css';
 import './darkmode.css';
 
@@ -165,6 +166,8 @@ function App() {
         </div>
       </div>
 
+      
+
       {/* 메시지 출력 영역 */}
       <div
         className="chat-messages"
@@ -178,23 +181,37 @@ function App() {
             {msg.sender === 'user' ? (
               <div className="message user-message">{msg.text}</div>
             ) : (
-              <div
-                className="message bot-message markdown"
-                dangerouslySetInnerHTML={renderMarkdown(msg.text)}
-              />
+              <>
+                <img
+                  src={botProfile}
+                  alt="챗봇 프로필"
+                  className="bot-profile"
+                />
+                <div
+                  className="message bot-message markdown"
+                  dangerouslySetInnerHTML={renderMarkdown(msg.text)}
+                />
+              </>
             )}
           </div>
         ))}
 
         {isTyping && (
-          <div className="typing-indicator" style={{ display: 'block' }}>
-            입력 중
+          <div className="message-wrapper bot">
+            <img
+              src={botProfile}
+              alt="챗봇 프로필"
+              className="bot-profile"
+            />
+            <div className="typing-indicator" style={{ display: 'block' }}>
+              입력 중
+            </div>
           </div>
         )}
         <div ref={messagesEndRef} />
       </div>
 
-      {/* 입력창 영역 */}
+      {/* 입력창 영역 (메시지 영역 밖 하단으로 이동) */}
       <div className="chat-input">
         <input
           type="text"
