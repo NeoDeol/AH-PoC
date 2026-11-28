@@ -57,7 +57,7 @@ def _search_by_region(dept_code, region):
 
 def recommend(question, lat=None, lon=None, top_k=5):
     """
-    증상 → 진료과 추천 → 사용자 위치 기준 근처 병원 추천.
+    증상 → 진료과 추천 → 사용자 위치 기준 근처 병원 추천을 한 번에 수행한다.
 
     Args:
         question (str): 사용자 증상 및 질문
@@ -65,14 +65,33 @@ def recommend(question, lat=None, lon=None, top_k=5):
         top_k (int): 반환할 병원 수
 
     Returns:
+        dict: find_nearby() 결과와 같은 형식
+    """
+    dept = recommend_dept(question)
+    return find_nearby(dept, lat, lon, top_k)
+
+
+def find_nearby(dept, lat=None, lon=None, top_k=5):
+    """
+    이미 추천된 진료과 정보로 근처 병원(또는 응급의료기관)을 찾는다.
+
+    채팅에서 진료과를 먼저 안내하고, 사용자가 병원 추천을 원할 때
+    위치와 함께 따로 호출하기 위한 함수 (진료과 추천을 다시 하지 않음).
+
+    Args:
+        dept (dict): recommend_dept() 결과
+            {"department", "dept_code", "reason", "needs_emergency"}
+        lat, lon (float | None): 사용자 위치
+        top_k (int): 반환할 병원 수
+
+    Returns:
         dict:
-            department, dept_code, reason, needs_emergency: recommend_dept 결과
+            department, dept_code, reason, needs_emergency: 입력한 진료과 정보
             type: "emergency" | "general"
             region: 사용자 행정구역 (일반 검색 시)
             hospitals: [{"name", "addr", "tel", "lat", "lon", "distance_km"}]
             message: 병원 목록이 비었을 때 등 안내 문구
     """
-    dept = recommend_dept(question)
     has_location = lat is not None and lon is not None
 
     # 응급 상황: 진료과와 무관하게 가까운 응급의료기관 안내

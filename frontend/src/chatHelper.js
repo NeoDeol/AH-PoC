@@ -41,3 +41,71 @@ export function formatAnswerWithSources(answer, insufficient, sources) {
 
   return `${baseText}\n\n---\n**참고 근거**\n${lines.join('\n')}`;
 }
+// 진료과 추천 결과를 병원 검색 제안이 가능한지 판단한다.
+// 응급이거나 진료과가 정해졌을 때만 병원 검색 버튼을 보여준다.
+export function canOfferHospitals(dept) {
+  if (!dept) return false;
+  if (dept.needs_emergency) return true;
+  return Boolean(dept.dept_code) && dept.department !== '판단 보류';
+}
+
+// 진료과 추천 결과(recommend_dept)를 마크다운으로 변환한다.
+// 응답에 hospital 필드가 없으면 빈 문자열을 반환해 기존 화면에 영향이 없다.
+export function formatDeptRecommendation(dept) {
+  if (!dept) return '';
+
+  const parts = ['\n\n---'];
+
+  if (dept.needs_emergency) {
+    parts.push('🚨 **응급 상황이 의심됩니다. 즉시 119에 연락하세요.**');
+    parts.push('가까운 응급실을 찾아드릴까요?');
+  } else if (canOfferHospitals(dept)) {
+    parts.push(`**추천 진료과: ${dept.department}**`);
+    if (dept.reason) parts.push(dept.reason);
+    parts.push(`근처 ${dept.department} 병원을 추천받으시겠어요?`);
+  } else if (dept.reason) {
+    parts.push(dept.reason);
+  }
+
+  return parts.join('\n\n');
+}
+
+// 근처 병원 검색 결과(find_nearby)를 마크다운으로 변환한다.
+export function formatHospitals(result) {
+  const isEmergency = result?.type === 'emergency';
+  const list = Array.isArray(result?.hospitals) ? result.hospitals : [];
+
+  if (list.length === 0) {
+    return result?.message || '근처에서 병원을 찾지 못했습니다.';
+  }
+
+  const title = isEmergency
+    ? '**가까운 응급의료기관**'
+    : `**근처 ${result.department} 병원**`;
+
+  const items = list
+    .map((h, i) => {
+      const dist = h.distance_km != null ? ` · ${h.distance_km}km` : '';
+      return `${i + 1}. **${h.name}**${dist}\n   ${h.addr} · ☎ ${h.tel}`;
+    })
+    .join('\n');
+
+  const notice = isEmergency
+    ? '\n\n위급하면 병원을 찾기 전에 먼저 **119**에 연락하세요.'
+    : '\n\n진료 시간과 진료 가능 여부는 방문 전 전화로 확인하세요.';
+
+  return `${title}\n\n${items}${notice}`;
+}
+
+// 목업 모드용 데이터
+export const MOCK_DEPT = {
+  department: '내과',
+  dept_code: 'D001',
+  reason: '목업 추천 이유입니다.',
+  needs_emergency: false,
+};
+
+export const MOCK_HOSPITALS = [
+  { name: '목업내과의원', addr: '서울특별시 강남구 테헤란로 1', tel: '02-000-0000', distance_km: 0.3 },
+  { name: '목업병원', addr: '서울특별시 강남구 강남대로 2', tel: '02-111-1111', distance_km: 0.8 },
+];
