@@ -1,0 +1,134 @@
+# AH-PoC — 의료 RAG 챗봇
+
+증상·의학 질문에 근거(출처)와 함께 답하고, 진료과와 근처 병원을 추천하는 PoC입니다.
+이 문서는 **팀원이 같은 방법으로 실행**할 수 있게 정리한 가이드입니다.
+
+## 구성
+
+```
+ 내 PC                                  인터넷                    Google Colab (T4 GPU)
+┌──────────────────────┐   HTTPS    ┌──────────────┐   http    ┌──────────────────────────────┐
+│ React (Vite)         │ ─────────► │ cloudflared  │ ────────► │ FastAPI (backend/app.py)     │
+│ localhost:5173       │            │ 터널         │ 127.0.0.1 │  ├ 검색 (BGE-M3 + BM25)      │
+│ frontend/            │ ◄───────── │ *.trycloudflare.com      │  ├ 답변 생성 (Gemini)        │
+└──────────────────────┘            └──────────────┘   :8000   │  └ 진료과·병원 추천          │
+                                                               └──────────────────────────────┘
+```
+
+- 검색 인덱스(약 6GB)가 Colab 메모리에 올라가 있어서 백엔드는 Colab에서 실행합니다.
+- 프론트는 각자 PC에서 실행하고, Colab이 알려 주는 터널 주소(`VITE_API_BASE_URL`)로 요청을 보냅니다.
+
+| 위치 | 역할 |
+|---|---|
+| `search.py` | A. 하이브리드 검색 (BGE-M3 dense + BM25, RRF) |
+| `generate.py` | B. Gemini 답변 생성, 객관식 평가 |
+| `compare.py` | dense vs hybrid 검색 비교 (Colab에서 실행) |
+| `backend/` | C. FastAPI 서버(`app.py`), 진료과·병원 추천, 근거 유형 분류 |
+| `frontend/` | React 챗봇 화면 |
+| `colab_backend.ipynb` | Colab에서 백엔드를 띄우는 노트북 |
+
+## 준비물
+
+1. **Node.js LTS** (프론트 실행용) — https://nodejs.org
+2. **Google 계정** (Colab, Drive)
+3. **팀 Drive의 `AH-PoC` 폴더를 "내 드라이브"에 바로가기로 추가**
+   - Drive에서 `AH-PoC` 폴더 우클릭 → **정리 → 바로가기 추가** → **내 드라이브** 선택
+   - 노트북이 `/content/drive/MyDrive/AH-PoC` 경로를 쓰기 때문에, 바로가기가 없으면 노트북 **4번 셀에서 `FileNotFoundError`** 가 납니다.
+   - 폴더 안에는 `emb.npy`, `chunks.jsonl.gz`(필수), `case_labels.json`(선택)이 있어야 합니다. 첫 실행 때 `bm25_index/`가 자동으로 만들어지므로 폴더에 **편집 권한**이 있어야 합니다.
+4. **API 키** (아래)
+
+## 키 준비
+
+저장소 루트의 `.env.example`을 복사해 `.env`를 만들고 값을 채웁니다.
+
+```
+GEMINI_API_KEY=       ← 각자 발급 (https://aistudio.google.com/apikey)
+GEMINI_MODEL=gemini-3.5-flash-lite
+NMC_API_KEY=          ← 팀 채팅으로 개인 전달받기
+KAKAO_REST_API_KEY=   ← 팀 채팅으로 개인 전달받기
+```
+
+- `NMC_API_KEY`, `KAKAO_REST_API_KEY`는 **저장소·공유 Drive 폴더에 올리지 마세요.** 팀 채팅으로 개인에게만 전달합니다.
+- `.env`는 `.gitignore`에 들어 있어 커밋되지 않습니다. 그래도 `git add -f`로 강제로 올리지 마세요.
+- 이 `.env`는 아래 백엔드 6번 셀에서 업로드할 때 씁니다.
+
+## 1. 백엔드 실행 (Colab)
+
+1. 노트북 열기: https://colab.research.google.com/github/NeoDeol/AH-PoC/blob/main/colab_backend.ipynb
+2. **런타임 → 런타임 유형 변경 → T4 GPU** 선택 후 저장
+3. **런타임 → 모두 실행**
+   - 1번 셀에서 Drive 연결 권한 팝업이 뜨면 허용합니다.
+   - 처음에는 패키지 설치, 데이터 복사, BM25 인덱스 생성으로 수 분~십수 분이 걸립니다. (BM25는 한 번 만들면 Drive에 저장되어 다음부터 빠릅니다)
+4. **6번 셀**에서 파일 선택 창이 뜨면 내 PC의 `.env`를 선택해 업로드합니다. (업로드한 파일은 읽은 뒤 바로 삭제되고 키는 화면에 출력되지 않습니다)
+5. **9번 셀** 출력에서 아래 줄을 복사합니다.
+   ```
+   VITE_API_BASE_URL=https://xxxx-xxxx-xxxx-xxxx.trycloudflare.com
+   ```
+6. **10번 셀**에서 `search_kind`가 `'real'`인지 확인합니다.
+   ```
+   {'search_loaded': True, 'generate_ready': True, 'search_kind': 'real'}
+   ```
+   `'fake'`이면 큰 경고가 나옵니다 → 아래 문제 해결 참고.
+
+> ⚠ **"GitHub에 사본 저장"을 하지 마세요.** 노트북에 키나 출력이 섞인 채로 공개 저장소에 올라갈 수 있습니다.
+> Colab 노트북 안에서 키를 변수에 직접 적었다면 저장·공유 전에 반드시 지우세요.
+
+터널 주소는 **실행할 때마다 바뀝니다.** Colab 세션(탭)을 닫거나 오래 유휴 상태면 세션이 끊깁니다.
+
+## 2. 프론트 실행 (내 PC)
+
+1. `frontend/.env.local` 파일을 만듭니다. 값은 위 5번에서 복사한 주소입니다 (끝에 `/`를 붙이지 않습니다).
+
+   **Windows PowerShell** — 저장소 루트에서:
+   ```powershell
+   Set-Content -Path frontend\.env.local -Encoding ascii -Value @(
+     "VITE_API_BASE_URL=https://xxxx-xxxx-xxxx-xxxx.trycloudflare.com",
+     "VITE_USE_MOCK=false"
+   )
+   ```
+   - 반드시 `-Encoding ascii`로 저장하세요. `utf8`로 저장하면 BOM이 붙어 Vite가 변수를 인식하지 못합니다.
+   - 메모장·에디터로 만들 때도 "UTF-8 (BOM 없음)" 또는 ASCII로 저장합니다.
+   - 파일 이름은 `.env`가 아니라 **`.env.local`** 입니다. (`frontend/.gitignore`가 `*.local`만 무시하므로 `.env`에 넣으면 커밋될 수 있습니다)
+
+2. 실행:
+   ```powershell
+   cd frontend
+   npm install        # 처음 한 번만
+   npm run dev
+   ```
+3. 브라우저에서 http://localhost:5173 을 엽니다. (Vite가 다른 포트로 떠도 백엔드 CORS는 localhost 계열 포트를 모두 허용합니다)
+
+`.env.local`을 바꾸면 **`npm run dev`를 껐다 다시 켜야** 반영됩니다.
+
+## 한 명만 백엔드를 띄워도 됩니다
+
+백엔드(Colab)를 한 명만 실행하고 그 사람이 터널 주소를 공유하면, 나머지는 자기 `frontend/.env.local`에 그 주소만 넣고 프론트를 실행하면 됩니다.
+다만 모든 요청이 **백엔드를 띄운 사람의 Gemini 할당량과 Colab 세션**을 씁니다. 그 사람이 세션을 닫으면 모두 끊깁니다.
+
+## 문제 해결
+
+| 증상 | 원인 / 해결 |
+|---|---|
+| 브라우저 개발자도구에 `404`, 요청이 `localhost:5173/api/chat`으로 간다 | `VITE_API_BASE_URL`이 비어 있다는 뜻입니다. ① 파일이 `frontend/` 안에 있는지 ② 이름이 정확히 `.env.local`인지 ③ ASCII(BOM 없음)로 저장했는지 ④ 값이 비어 있지 않은지 확인하고 **`npm run dev` 재시작** |
+| 10번 셀 터널 health가 DNS 오류로 실패 | 터널 주소가 퍼지기까지 몇 분 걸릴 수 있습니다. 잠시 기다린 뒤 10번 셀을 다시 실행하거나, 안 되면 9번 셀부터 다시 실행합니다. 내 PC 브라우저에서 `<터널 주소>/api/health`를 열어 직접 확인해도 됩니다 |
+| 위치 권한 거부로 병원 추천이 안 된다 | 브라우저 주소창 왼쪽 아이콘 → **사이트 설정 → 위치 허용**. Windows는 **설정 → 개인 정보 및 보안 → 위치** 서비스도 켜져 있어야 합니다 |
+| Colab 로그에 `BGE-M3 로드 (cpu)` | GPU가 아닌 CPU로 로드된 것입니다(매우 느림). **런타임 유형을 T4 GPU로** 바꾸고 5번 셀부터 다시 실행합니다 |
+| 10번 셀에 `search_kind`가 `'fake'` 경고 | 가짜 검색으로 답하는 중입니다. **7번 셀(init)을 다시 실행**한 뒤 10번 셀로 확인합니다 |
+| Colab 세션이 끊겼다 / 터널 주소가 바뀌었다 | 터널만 끊겼다면 **9번 셀부터** 다시 실행합니다. 세션(런타임)이 초기화됐다면 처음부터 모두 실행합니다. 어느 쪽이든 새 주소를 `frontend/.env.local`에 넣고 `npm run dev`를 재시작합니다 |
+| 병원 추천이 "가져오지 못했습니다"(502) | `NMC_API_KEY`, `KAKAO_REST_API_KEY`가 올바른지 확인합니다 (카카오 앱의 로컬 API 사용 설정 포함). 자세한 원인은 Colab 로그에 나옵니다 |
+| 6번 셀에서 "키가 비어 있습니다" 경고 | 업로드한 `.env`에 해당 키가 없거나 비어 있습니다. `.env.example` 형식(`이름=값`, 한 줄씩)인지 확인합니다 |
+
+## 로컬 백엔드 (검색 없이 진료과·병원 추천만)
+
+Colab 없이 화면만 확인하고 싶을 때입니다. 검색 데이터가 없으므로 답변 대신 "검색 모듈이 로드되지 않았습니다" 안내가 나오고, **진료과 추천과 병원 추천만** 동작합니다.
+
+```powershell
+# 저장소 루트에서 (.env 필요)
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install fastapi uvicorn python-dotenv requests google-genai numpy
+uvicorn backend.app:app --port 8000
+```
+
+`frontend/.env.local`의 주소를 `VITE_API_BASE_URL=http://localhost:8000`으로 바꾸고 `npm run dev`를 재시작합니다.
+(검색용 패키지 `faiss-cpu`, `bm25s`, `sentence-transformers`는 로컬에서는 필요 없습니다)
