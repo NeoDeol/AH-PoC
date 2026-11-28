@@ -1,4 +1,6 @@
 import os
+from math import radians, sin, cos, asin, sqrt
+
 import requests
 import xml.etree.ElementTree as ET
 
@@ -12,6 +14,7 @@ load_dotenv(BASE_DIR / ".env")
 
 # API Key
 SERVICE_KEY = os.getenv("NMC_API_KEY")
+KAKAO_REST_API_KEY = os.getenv("KAKAO_REST_API_KEY")
 
 # 국립중앙의료원 병·의원 검색 API 주소
 BASE_URL = (
@@ -19,6 +22,87 @@ BASE_URL = (
     "HsptlAsembySearchService/"
     "getHsptlMdcncListInfoInqire"
 )
+
+# 국립중앙의료원 응급의료기관 위치 기반 검색 API 주소
+# (병·의원 API와 별도 서비스라 data.go.kr에서 따로 활용신청 필요)
+EMERGENCY_URL = (
+    "https://apis.data.go.kr/B552657/"
+    "ErmctInfoInqireService/"
+    "getEgytLcinfoInqire"
+)
+
+# 카카오 좌표 → 행정구역 변환 API 주소
+KAKAO_REGION_URL = "https://dapi.kakao.com/v2/local/geo/coord2regioncode.json"
+
+
+def _to_float(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_nmc_items(content):
+    """NMC API XML 응답에서 오류를 확인하고 item 목록을 반환한다."""
+    root = ET.fromstring(content)
+
+    result_code = root.findtext(".//header/resultCode")
+    result_msg = root.findtext(".//header/resultMsg")
+
+    if result_code != "00":
+        raise RuntimeError(
+            f"병원 API 오류: {result_code} / {result_msg}"
+        )
+
+    return root.findall(".//item")
+
+
+def haversine(lat1, lon1, lat2, lon2):
+    """
+    두 좌표 사이의 직선 거리(km)를 계산한다.
+    """
+    R = 6371.0  # 지구 반지름(km)
+
+    dlat = radians(lat2 - lat1)
+    dlon = radians(lon2 - lon1)
+
+    a = (
+        sin(dlat / 2) ** 2
+        + cos(radians(lat1)) * cos(radians(lat2)) * sin(dlon / 2) ** 2
+    )
+
+    return 2 * R * asin(sqrt(a))
+
+
+def coord_to_region(lat, lon):
+    """
+    카카오 역지오코딩으로 좌표를 행정구역으로 변환한다.
+
+    Returns:
+        dict | None: {"sido": "서울특별시", "sigungu": "강남구"}
+    """
+    if not KAKAO_REST_API_KEY:
+        raise ValueError("KAKAO_REST_API_KEY가 설정되지 않았습니다.")
+
+    response = requests.get(
+        KAKAO_REGION_URL,
+        headers={"Authorization": f"KakaoAK {KAKAO_REST_API_KEY}"},
+        params={"x": lon, "y": lat},  # x = 경도, y = 위도
+        timeout=5
+    )
+
+    response.raise_for_status()
+
+    for doc in response.json().get("documents", []):
+        # B: 법정동, H: 행정동
+        if doc.get("region_type") == "B":
+            return {
+                "sido": doc.get("region_1depth_name", ""),
+                # 세종시는 빈 문자열
+                "sigungu": doc.get("region_2depth_name", "")
+            }
+
+    return None
 
 def find_hospitals(dept=None, region=None, num_rows=10):
     """
@@ -30,7 +114,7 @@ def find_hospitals(dept=None, region=None, num_rows=10):
         num_rows (int): 조회할 병원 수
 
     Returns:
-        list: [{"name", "addr", "tel"}]
+        list: [{"name", "addr", "tel", "lat", "lon"}]
     """
 
     service_key = SERVICE_KEY
@@ -66,26 +150,9 @@ def find_hospitals(dept=None, region=None, num_rows=10):
 
     response.raise_for_status()
 
-    # XML 파싱
-    root = ET.fromstring(response.content)
-
-    # API 오류 확인
-    result_code = root.findtext(
-        ".//header/resultCode"
-    )
-
-    result_msg = root.findtext(
-        ".//header/resultMsg"
-    )
-
-    if result_code != "00":
-        raise RuntimeError(
-            f"병원 API 오류: {result_code} / {result_msg}"
-        )
-
     hospitals = []
 
-    for item in root.findall(".//item"):
+    for item in _parse_nmc_items(response.content):
 
         name = item.findtext("dutyName")
         addr = item.findtext("dutyAddr")
@@ -94,7 +161,65 @@ def find_hospitals(dept=None, region=None, num_rows=10):
         hospitals.append({
             "name": name or "정보 없음",
             "addr": addr or "정보 없음",
-            "tel": tel or "정보 없음"
+            "tel": tel or "정보 없음",
+            "lat": _to_float(item.findtext("wgs84Lat")),
+            "lon": _to_float(item.findtext("wgs84Lon"))
         })
+
+    return hospitals
+
+
+def find_emergency(lat, lon, num_rows=5):
+    """
+    사용자 좌표 기준으로 가까운 응급의료기관을 검색한다.
+
+    Returns:
+        list: [{"name", "addr", "tel", "lat", "lon", "distance_km"}]
+    """
+    if not SERVICE_KEY:
+        raise ValueError("NMC_API_KEY가 설정되지 않았습니다.")
+
+    params = {
+        "serviceKey": SERVICE_KEY,
+        "WGS84_LAT": lat,
+        "WGS84_LON": lon,
+        "numOfRows": num_rows,
+        "pageNo": 1,
+        "_type": "xml"
+    }
+
+    response = requests.get(
+        EMERGENCY_URL,
+        params=params,
+        timeout=15
+    )
+
+    response.raise_for_status()
+
+    hospitals = []
+
+    for item in _parse_nmc_items(response.content):
+        h_lat = _to_float(item.findtext("latitude"))
+        h_lon = _to_float(item.findtext("longitude"))
+
+        # API가 주는 distance 대신 haversine으로 직접 계산해 단위를 km로 통일
+        distance = (
+            round(haversine(lat, lon, h_lat, h_lon), 2)
+            if h_lat is not None and h_lon is not None
+            else None
+        )
+
+        hospitals.append({
+            "name": item.findtext("dutyName") or "정보 없음",
+            "addr": item.findtext("dutyAddr") or "정보 없음",
+            "tel": item.findtext("dutyTel1") or "정보 없음",
+            "lat": h_lat,
+            "lon": h_lon,
+            "distance_km": distance
+        })
+
+    hospitals.sort(
+        key=lambda h: h["distance_km"] if h["distance_km"] is not None else float("inf")
+    )
 
     return hospitals
