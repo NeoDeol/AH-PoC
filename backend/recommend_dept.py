@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from dotenv import load_dotenv
 from google import genai
+from google.genai import types
 
 from .dept_codes import DEPT_CODES
 
@@ -19,11 +20,22 @@ load_dotenv(BASE_DIR / ".env")
 # Gemini 설정
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_TIMEOUT_MS = int(os.getenv("GEMINI_TIMEOUT_MS", "10000"))   # 응답 대기 최대 10초
+MAX_ATTEMPTS = 3
 
 if not GEMINI_API_KEY:
     raise ValueError("GEMINI_API_KEY가 설정되지 않았습니다.")
 
-client = genai.Client(api_key=GEMINI_API_KEY)
+# timeout이 없으면 서버가 응답하지 않을 때 무한 대기함
+client = genai.Client(
+    api_key=GEMINI_API_KEY,
+    http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS),
+)
+
+def _is_retryable(e):
+    """서버 오류(5xx)와 응답 시간 초과만 재시도한다."""
+    # timeout 예외 클래스는 google-genai 버전에 따라 패키지가 달라서 이름으로 판별
+    return isinstance(e, ServerError) or "Timeout" in type(e).__name__
 
 
 # 공식 진료과 목록
