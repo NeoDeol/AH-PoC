@@ -1,3 +1,7 @@
 .env
 __pycache__/
 *.pyc
+*.ipynb
+.ipynb_checkpoints/
+eval_*.jsonl
+bm25_index/
