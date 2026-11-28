@@ -1,0 +1,12 @@
+# backend/app.py 와 backend/*.py 가 import 하는 패키지 (버전은 고정하지 않음: Colab 사전 설치 패키지와 충돌 방지)
+fastapi
+uvicorn
+python-dotenv
+requests
+google-genai
+numpy
+
+# 루트 search.py 의 지연 import (torch 는 Colab 에 기본 설치되어 있음)
+faiss-cpu
+bm25s
+sentence-transformers
