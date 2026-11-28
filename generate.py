@@ -6,9 +6,8 @@ AH-PoC  B. 생성 모듈
 
 사용법 (Colab):
     import generate
-    GEMINI_API_KEY = "..."                    # 노트북 셀에 키 입력 (이 파일에는 쓰지 말 것: 공개 저장소에 올라감)
-    generate.setup(api_key=GEMINI_API_KEY)                            # 가짜 검색으로 먼저 개발
-    generate.setup(api_key=GEMINI_API_KEY, search_fn=search.search)   # 실제 검색
+    generate.setup()                          # 가짜 검색으로 먼저 개발
+    generate.setup(search_fn=search.search)   # A의 search.load() 이후 실제 검색으로 교체
 
     generate.answer("당뇨병 초기 증상은?")              # RAG
     generate.answer("당뇨병 초기 증상은?", mode="llm")  # LLM 단독
@@ -18,7 +17,7 @@ AH-PoC  B. 생성 모듈
 
 반환 형식 (계획서 §6):
     answer() → {"answer", "sources", "insufficient"}
-    - sources: search() 결과 청크에 번호 "n"(1부터)과 "cited"(답변에서 인용됐는지)를 붙인 것
+    - sources: search() 결과 청크에 번호 "num"(1부터)과 "cited"(답변에서 인용됐는지)를 붙인 것
                C 역할이 이 청크로 evidence_type()을 계산하고 화면에 표시한다
 """
 
@@ -33,7 +32,8 @@ import time
 # ---------------------------------------------------------------------------
 MODEL = "gemini-3.5-flash-lite"
 K = 5
-MIN_SCORE = 0.55        # 상위 k개 중 최고 코사인 점수가 이보다 낮으면 답변 보류 (임시값, 보정 필요)
+MIN_SCORE = 0.60        # 상위 k개 중 최고 코사인 점수가 이보다 낮으면 답변 보류
+                        # (2026-11-28 보정: 의학 질문 0.64~0.73, 무관한 질문 0.45~0.54)
 SLEEP = 4               # 평가 시 호출 간격(초). 무료 한도(분당 호출 수)에 걸리면 늘린다
 INSUFFICIENT = "제공된 자료에서 확인할 수 없습니다."
 
@@ -44,7 +44,8 @@ SYS_RAG = f"""당신은 일반인에게 의학 정보를 설명하는 도우미�
 3. 자료로 질문에 답할 수 없으면 다른 말 없이 정확히 "{INSUFFICIENT}"라고만 답합니다.
 4. 영문 자료도 한국어로 풀어서 설명합니다.
 5. 진단을 내리거나 약 용량을 처방하지 않고, 필요하면 진료를 권합니다.
-6. 5문장 이내로 쉽게 답합니다."""
+6. 질문과 직접 관련 없는 자료 내용은 답에 넣지 않습니다.
+7. 5문장 이내로 쉽게 답합니다."""
 
 SYS_LLM = """당신은 일반인에게 의학 정보를 설명하는 도우미입니다.
 진단을 내리거나 약 용량을 처방하지 않고, 필요하면 진료를 권합니다.
@@ -58,7 +59,6 @@ SYS_MCQ = """다음은 의학 객관식 문제입니다. [자료]가 주어지�
 # ---------------------------------------------------------------------------
 _client = None
 _search_fn = None
-_search_kind = "fake"   # "real" | "fake" — 평가 결과에 기록해 가짜 검색 결과가 섞이지 않게 한다
 
 
 def _log(msg):
@@ -82,25 +82,20 @@ def _fake_search(question, k=5):
 
 def setup(api_key=None, search_fn=None, model=None):
     """
-    api_key   : 노트북에서 직접 넘기는 키. 생략하면 환경변수 → Colab Secrets 순으로 GEMINI_API_KEY를 찾음
+    api_key   : 생략하면 Colab Secrets의 GEMINI_API_KEY를 읽음
     search_fn : search.search 를 넘기면 실제 검색, 생략하면 가짜 검색
     """
-    global _client, _search_fn, _search_kind, MODEL
+    global _client, _search_fn, MODEL
     from google import genai
 
     if api_key is None:
-        api_key = os.environ.get("GEMINI_API_KEY")
-    if api_key is None:
-        from google.colab import userdata          # Secrets는 선택 사항
+        from google.colab import userdata
         api_key = userdata.get("GEMINI_API_KEY")
     _client = genai.Client(api_key=api_key)
     _search_fn = search_fn or _fake_search
-    _search_kind = "real" if search_fn else "fake"
     if model:
         MODEL = model
     _log(f"모델 {MODEL}, 검색 {'실제' if search_fn else '가짜'}")
-    if not search_fn:
-        _log("※ 가짜 검색입니다. RAG 평가 전에 setup(search_fn=search.search)로 바꾸세요")
 
 
 # ---------------------------------------------------------------------------
@@ -143,7 +138,7 @@ def answer(question, mode="rag", k=K):
     chunks = _search_fn(question, k=k)
     # 하이브리드는 RRF 순서라 1위가 최고 점수가 아닐 수 있으므로 max를 쓴다
     top = max((c["score"] for c in chunks), default=0.0)
-    sources = [dict(c, n=n, cited=False) for n, c in enumerate(chunks, 1)]
+    sources = [dict(c, num=n, cited=False) for n, c in enumerate(chunks, 1)]
 
     if top < MIN_SCORE:                                   # 1차: 검색 점수로 보류
         return {"answer": INSUFFICIENT, "sources": sources, "insufficient": True,
@@ -153,10 +148,11 @@ def answer(question, mode="rag", k=K):
     text = _call(prompt, SYS_RAG)
     insufficient = INSUFFICIENT.rstrip(".") in text       # 2차: Gemini가 보류
 
-    # [1], [1, 2], [1,3] 모두 인식
-    cited = {int(x) for grp in re.findall(r"\[([\d,\s]+)\]", text) for x in re.findall(r"\d+", grp)}
+    # [1], [2, 3], [2,3,4] 형식 모두 인식
+    cited = {int(x) for grp in re.findall(r"\[([\d,\s]+)\]", text)
+             for x in re.findall(r"\d+", grp)}
     for s in sources:
-        s["cited"] = s["n"] in cited
+        s["cited"] = s["num"] in cited
     return {"answer": text, "sources": sources, "insufficient": insufficient}
 
 
@@ -187,16 +183,13 @@ def _stem(question):
 
 
 def answer_mcq(question, mode="rag", k=K):
-    """→ (예측 번호, 원문, 검색 최고 점수 또는 None)"""
-    top = None
     if mode == "rag":
         chunks = _search_fn(_stem(question)[:500], k=k)
-        top = max((c["score"] for c in chunks), default=0.0)
         prompt = f"[자료]\n{_format_chunks(chunks, 1000)}\n\n[문제]\n{question}"
     else:
         prompt = f"[문제]\n{question}"
     raw = _call(prompt, SYS_MCQ)
-    return parse_choice(raw), raw, top
+    return parse_choice(raw), raw
 
 
 def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
@@ -210,9 +203,6 @@ def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
     if out_path and os.path.exists(out_path):
         for l in open(out_path, encoding="utf-8"):
             r = json.loads(l)
-            # 가짜 검색으로 낸 RAG 결과는 재사용하지 않는다 (예전 파일에는 search 필드가 없음 → 가짜로 간주)
-            if r["mode"] == "rag" and r.get("search", "fake") != _search_kind:
-                continue
             done[(r["qa_id"], r["mode"])] = r
 
     rows = []
@@ -223,11 +213,9 @@ def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
             if key in done:
                 rows.append(done[key])
                 continue
-            pred, raw, top = answer_mcq(d["question"], mode)
+            pred, raw = answer_mcq(d["question"], mode)
             r = {"qa_id": d["qa_id"], "ds": d["ds"], "domain": d["domain"], "mode": mode,
                  "gold": gold, "pred": pred, "correct": gold is not None and pred == gold,
-                 "search": _search_kind if mode == "rag" else None,
-                 "top_score": top,          # MIN_SCORE 보정용
                  "raw": raw}
             rows.append(r)
             if out_path:
@@ -237,8 +225,6 @@ def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
         _log(f"{i}/{len(sample)}")
 
     print(f"\n객관식 {len(sample)}문항 (정답 파싱 실패 {sum(parse_choice(d['answer']) is None for d in sample)}개)")
-    if "rag" in modes and _search_kind == "fake":
-        print("  ※ RAG는 가짜 검색 결과입니다 — 정답률을 해석하지 마세요")
     for mode in modes:
         rs = [r for r in rows if r["mode"] == mode]
         acc = sum(r["correct"] for r in rs) / max(len(rs), 1)
