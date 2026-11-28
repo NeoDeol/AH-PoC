@@ -5,6 +5,9 @@ import settingsLogo from './setting_logo.png';
 import botProfile from './botprofile.png';
 import './App.css';
 import './darkmode.css';
+import { MOCK_SOURCES, formatAnswerWithSources } from './chatHelper';
+
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
 
 function App() {
   // 상태 관리
@@ -48,7 +51,7 @@ function App() {
   const handleSendMessage = async (e) => {
     e?.preventDefault();
     const trimmed = inputText.trim();
-    if (!trimmed) return;
+    if (!trimmed || isTyping) return;
 
     // 1. 사용자 메시지 추가
     const userMsg = {
@@ -60,31 +63,56 @@ function App() {
     setInputText('');
     setIsTyping(true);
 
-    // 2. 백엔드(RAG API) 연동 부분 (현재는 임시 응답 시뮬레이션)
+    // 2. 백엔드(RAG API) 연동 또는 목업 응답
     try {
-      // 실제 API 연동 시 아래 주석을 해제하고 fetch 로직을 연결하세요.
-      /*
-      const response = await fetch('/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: trimmed }),
-      });
-      const data = await response.json();
-      const botReply = data.answer;
-      */
+      let data;
 
-      // 임시 응답 (1초 딜레이)
-      setTimeout(() => {
-        const botMsg = {
+      if (import.meta.env.VITE_USE_MOCK === 'true') {
+        const isInsufficient = trimmed.includes('보류') || trimmed.includes('근거없음');
+        data = {
+          answer: isInsufficient
+            ? '제공된 근거 자료만으로는 질문에 대해 충분히 검증된 답변을 내리기 어렵습니다. 의료진 상담이나 병원 진료를 권장합니다.'
+            : `**"${trimmed}"**에 대한 답변입니다 [1][2].\n\n- AH-PoChat 목업 응답입니다.`,
+          insufficient: isInsufficient,
+          sources: isInsufficient ? [] : MOCK_SOURCES,
+        };
+      } else {
+        const response = await fetch(`${API_BASE_URL}/api/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ message: trimmed }),
+        });
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        data = await response.json();
+      }
+
+      const botText = formatAnswerWithSources(
+        data.answer,
+        Boolean(data.insufficient),
+        data.sources
+      );
+
+      setMessages((prev) => [
+        ...prev,
+        {
           id: Date.now() + 1,
           sender: 'bot',
-          text: `**"${trimmed}"**에 대한 답변입니다.\n\n- Ah-Pochat 테스트 응답입니다.\n- \`script.js\`의 API 호출 로직을 이곳에 연결해 주세요.`,
-        };
-        setMessages((prev) => [...prev, botMsg]);
-        setIsTyping(false);
-      }, 1000);
+          text: botText,
+        },
+      ]);
     } catch (error) {
       console.error('Error:', error);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: Date.now() + 1,
+          sender: 'bot',
+          text: `응답을 불러오는 중 오류가 발생했습니다 (${error.message}).`,
+        },
+      ]);
+    } finally {
       setIsTyping(false);
     }
   };
@@ -92,13 +120,13 @@ function App() {
   // Enter 키 입력 처리
   const handleKeyDown = (e) => {
     if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-      handleSendMessage();
+      handleSendMessage(e);
     }
   };
 
   // 마크다운 HTML 변환
   const renderMarkdown = (text) => {
-    return { __html: marked.parse(text) };
+    return { __html: marked.parse(text || '') };
   };
 
   return (
@@ -168,8 +196,6 @@ function App() {
         </div>
       </div>
 
-      
-
       {/* 메시지 출력 영역 */}
       <div
         className="chat-messages"
@@ -213,7 +239,7 @@ function App() {
         <div ref={messagesEndRef} />
       </div>
 
-      {/* 입력창 영역 (메시지 영역 밖 하단으로 이동) */}
+      {/* 입력창 영역 */}
       <div className="chat-input">
         <input
           type="text"
