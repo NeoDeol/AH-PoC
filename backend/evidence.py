@@ -22,7 +22,8 @@ TYPE_LABEL = {
 }
 
 # 국문 학술지: T2 기본, Gemini가 증례로 판정한 문서만 T3
-JOURNALS = {"KJM", "KJG", "KSEM", "PEMJ"}
+# CPHO = Clinical Pediatric Hematology-Oncology (소아혈액종양 학술지, 샘플에 원저·증례 확인)
+JOURNALS = {"KJM", "KJG", "KSEM", "PEMJ", "CPHO"}
 
 # src 50종 전체 (2026-11-28 chunks.jsonl.gz 기준). 학술지 4종은 JOURNALS에서 처리
 SRC_TYPE = {
@@ -33,9 +34,8 @@ SRC_TYPE = {
     "who": "T4",
     "Medscape": "T4",
     "대한의학회": "T4",
-    "guide_kr": "T4",                 # 확인 필요: 이름상 국내 가이드라인
-    "보건복지부_국립암센터": "T4",      # 확인 필요: 국가 검진·진료 권고로 추정
-    "영상의학회": "T4",               # 확인 필요: 교육 자료면 T5
+    "guide_kr": "T4",                 # 확인: 권고 등급·권고안 본문 (11-28)
+    "보건복지부_국립암센터": "T4",      # 확인: 진료 가이드라인 (참고문헌 부분 다수) (11-28)
     "안과학회": "T4",
     "비뇨의학회": "T4",
     "대한결핵및호흡기학회": "T4",
@@ -67,7 +67,9 @@ SRC_TYPE = {
     "Harrison-21": "T5",
     "Campbell": "T5",
     "성균관대학교 의과대학 학생강의록": "T5",   # 강의록 → 교과서에 가장 가까움
-    "ICL": "T5",                      # 확인 필요: Instructional Course Lectures로 추정
+    "ICL": "T5",                      # 확인: 정형외과 교육 강의 (11-28)
+    "영상의학회": "T5",               # 확인: 영상 소견 교육 자료, 가이드라인 아님 (11-28)
+    "docx(미상)": "T5",               # 잠정: 영문 샘플이 생화학 교과서. 국문(99%) 샘플 미확인
 
     # T6 일반 의료정보
     "medlineplus": "T6",
@@ -76,8 +78,6 @@ SRC_TYPE = {
     "nedrug": "T6",
     "세브란스병원": "T6",
     "서울대학교병원": "T6",
-    "CPHO": "T6",                     # 확인 필요: 정체 불명
-    "docx(미상)": "T6",               # 확인 필요: 출처 미상
 
     # T7 위키
     "wikidoc": "T7",
@@ -88,16 +88,28 @@ DEFAULT_TYPE = "T6"   # 목록에 없는 새 src
 _case_labels = {}     # {"ds/c_id": True(증례) | False}
 
 
+def _norm_key(key):
+    """'esstl/33941_2' → 'esstl/33941'
+    학술지 c_id 끝번호(_1, _2, _3)는 같은 문서의 조각이라 보고 판정을 공유한다.
+    (11-28 기준 _1: 6,633 / _2: 71 / _3: 1)"""
+    base, sep, n = key.rpartition("_")
+    return base if sep and n.isdigit() else key
+
+
 def _doc_key(chunk):
-    return f"{chunk.get('ds')}/{chunk.get('c_id')}"
+    return _norm_key(f"{chunk.get('ds')}/{chunk.get('c_id')}")
 
 
 def load_case_labels(path):
-    """Gemini 증례 판정 결과 로드. 파일이 없으면 학술지는 모두 T2."""
+    """Gemini 증례 판정 결과 로드 ({"ds/c_id": bool}). 파일이 없으면 학술지는 모두 T2.
+    한 문서의 조각 중 하나라도 증례면 증례로 본다."""
     global _case_labels
+    _case_labels = {}
     if path and os.path.exists(path):
         with open(path, encoding="utf-8") as f:
-            _case_labels = json.load(f)
+            for k, v in json.load(f).items():
+                nk = _norm_key(k)
+                _case_labels[nk] = _case_labels.get(nk, False) or bool(v)
     return len(_case_labels)
 
 
@@ -112,3 +124,11 @@ def evidence_type(chunk):
 def evidence_label(chunk):
     t = evidence_type(chunk)
     return t, TYPE_LABEL[t]
+
+
+def attach_evidence(sources):
+    """generate.answer()의 sources 각 항목에 유형을 붙인다 (제자리 수정 + 반환).
+    추가 필드: evidence_type ("T4"), evidence_label ("가이드라인")"""
+    for s in sources or []:
+        s["evidence_type"], s["evidence_label"] = evidence_label(s)
+    return sources
