@@ -4,7 +4,7 @@ import xml.etree.ElementTree as ET
 
 from dotenv import load_dotenv
 from pathlib import Path
-from dept_codes import DEPT_CODES
+from .dept_codes import DEPT_CODES
 
 # 프로젝트 루트의 .env 파일 불러오기
 BASE_DIR = Path(__file__).resolve().parent.parent
