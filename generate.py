@@ -6,8 +6,9 @@ AH-PoC  B. 생성 모듈
 
 사용법 (Colab):
     import generate
-    generate.setup()                          # 가짜 검색으로 먼저 개발
-    generate.setup(search_fn=search.search)   # A의 search.load() 이후 실제 검색으로 교체
+    GEMINI_API_KEY = "..."                    # 노트북 셀에만 쓸 것 (이 파일은 공개 저장소에 올라감)
+    generate.setup(api_key=GEMINI_API_KEY)                            # 가짜 검색으로 먼저 개발
+    generate.setup(api_key=GEMINI_API_KEY, search_fn=search.search)   # 실제 검색
 
     generate.answer("당뇨병 초기 증상은?")              # RAG
     generate.answer("당뇨병 초기 증상은?", mode="llm")  # LLM 단독
@@ -59,6 +60,7 @@ SYS_MCQ = """다음은 의학 객관식 문제입니다. [자료]가 주어지�
 # ---------------------------------------------------------------------------
 _client = None
 _search_fn = None
+_search_kind = "fake"   # "real" | "fake" — 평가 결과에 기록해 가짜 검색 결과가 섞이지 않게 한다
 
 
 def _log(msg):
@@ -85,7 +87,7 @@ def setup(api_key=None, search_fn=None, model=None):
     api_key   : 생략하면 Colab Secrets의 GEMINI_API_KEY를 읽음
     search_fn : search.search 를 넘기면 실제 검색, 생략하면 가짜 검색
     """
-    global _client, _search_fn, MODEL
+    global _client, _search_fn, _search_kind, MODEL
     from google import genai
 
     if api_key is None:
@@ -93,9 +95,12 @@ def setup(api_key=None, search_fn=None, model=None):
         api_key = userdata.get("GEMINI_API_KEY")
     _client = genai.Client(api_key=api_key)
     _search_fn = search_fn or _fake_search
+    _search_kind = "real" if search_fn else "fake"
     if model:
         MODEL = model
     _log(f"모델 {MODEL}, 검색 {'실제' if search_fn else '가짜'}")
+    if not search_fn:
+        _log("※ 가짜 검색입니다. RAG 평가 전에 setup(search_fn=search.search)로 바꾸세요")
 
 
 # ---------------------------------------------------------------------------
@@ -183,13 +188,16 @@ def _stem(question):
 
 
 def answer_mcq(question, mode="rag", k=K):
+    """→ (예측 번호, 원문, 검색 최고 점수 또는 None)"""
+    top = None
     if mode == "rag":
         chunks = _search_fn(_stem(question)[:500], k=k)
+        top = max((c["score"] for c in chunks), default=0.0)
         prompt = f"[자료]\n{_format_chunks(chunks, 1000)}\n\n[문제]\n{question}"
     else:
         prompt = f"[문제]\n{question}"
     raw = _call(prompt, SYS_MCQ)
-    return parse_choice(raw), raw
+    return parse_choice(raw), raw, top
 
 
 def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
@@ -203,6 +211,9 @@ def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
     if out_path and os.path.exists(out_path):
         for l in open(out_path, encoding="utf-8"):
             r = json.loads(l)
+            # 가짜 검색으로 낸 RAG 결과는 재사용하지 않는다 (예전 파일에는 search 필드가 없음 → 가짜로 간주)
+            if r["mode"] == "rag" and r.get("search", "fake") != _search_kind:
+                continue
             done[(r["qa_id"], r["mode"])] = r
 
     rows = []
@@ -213,9 +224,11 @@ def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
             if key in done:
                 rows.append(done[key])
                 continue
-            pred, raw = answer_mcq(d["question"], mode)
+            pred, raw, top = answer_mcq(d["question"], mode)
             r = {"qa_id": d["qa_id"], "ds": d["ds"], "domain": d["domain"], "mode": mode,
                  "gold": gold, "pred": pred, "correct": gold is not None and pred == gold,
+                 "search": _search_kind if mode == "rag" else None,
+                 "top_score": top,          # MIN_SCORE 보정용: 이 값이 MIN_SCORE 미만이면 실서비스에선 보류됐을 문항
                  "raw": raw}
             rows.append(r)
             if out_path:
@@ -225,6 +238,8 @@ def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
         _log(f"{i}/{len(sample)}")
 
     print(f"\n객관식 {len(sample)}문항 (정답 파싱 실패 {sum(parse_choice(d['answer']) is None for d in sample)}개)")
+    if "rag" in modes and _search_kind == "fake":
+        print("  ※ RAG는 가짜 검색 결과입니다 — 정답률을 해석하지 마세요")
     for mode in modes:
         rs = [r for r in rows if r["mode"] == mode]
         acc = sum(r["correct"] for r in rs) / max(len(rs), 1)
