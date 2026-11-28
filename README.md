@@ -23,7 +23,7 @@
 | `search.py` | A. 하이브리드 검색 (BGE-M3 dense + BM25, RRF) |
 | `generate.py` | B. Gemini 답변 생성, 객관식 평가 |
 | `compare.py` | dense vs hybrid 검색 비교 (Colab에서 실행) |
-| `backend/` | C. FastAPI 서버(`app.py`), 진료과·병원 추천, 근거 유형 분류 |
+| `backend/` | 서버 app.py(A), 진료과·병원 추천(D), 근거 유형 evidence.py(C) |
 | `frontend/` | React 챗봇 화면 |
 | `colab_backend.ipynb` | Colab에서 백엔드를 띄우는 노트북 |
 
