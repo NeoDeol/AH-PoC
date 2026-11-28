@@ -5,3 +5,4 @@ __pycache__/
 .ipynb_checkpoints/
 eval_*.jsonl
 bm25_index/
+.venv/
