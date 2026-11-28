@@ -12,6 +12,10 @@ from .dept_codes import DEPT_CODES
 import time
 from google.genai.errors import ServerError
 
+available_departments = "\n".join(
+    f"- {name}: {code}"
+    for name, code in DEPT_CODES.items()
+)
 
 # 프로젝트 루트의 .env 로드
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -96,6 +100,17 @@ def recommend_dept(question):
     4. 추천 이유는 사용자가 이해하기 쉽게 작성하세요.
     5. 심각한 응급 증상이 의심되는 경우 needs_emergency를 true로 설정하세요.
     6. 응급 상황이 의심되면 일반 병원 검색보다 즉각적인 응급의료 이용을 안내해야 합니다.
+    7. 순환기내과, 호흡기내과, 소화기내과 등 세부 내과 진료가 필요한 경우 모두 '내과'를 선택하세요.
+    8. 흉부외과, 외과, 신경외과 등 외과 계열은 수술이나 외과적 처치가 필요한 상황이 명확한 경우에만 선택하세요.
+    9. 추천 이유에 언급하는 진료과는 최종 선택한 진료과와 일치해야 합니다. 선택할 수 없는 세부 진료과를 별도로 추천하지 마세요.
+    10. 진료과 선택은 제공된 진료과 목록과 코드에 포함된 항목만 사용하세요.
+    
+    사용 가능한 진료과 목록: {available_departments}
+    
+    진료과 선택 규칙:
+    - 위 목록에 포함된 진료과 중 하나를 선택하세요.
+    - 세부 진료과가 목록에 없다면 해당 세부 진료과가 속하는 상위 진료과를 선택하세요.
+    - 진료과 목록에 없는 명칭이나 코드를 임의로 생성하지 마세요.
 
     사용자 질문:
     {question}
@@ -104,7 +119,7 @@ def recommend_dept(question):
     
     response = None
     
-    for attempt in range(3):
+    for attempt in range(MAX_ATTEMPTS):
         try:
             response = client.models.generate_content(
                 model=GEMINI_MODEL,
@@ -116,12 +131,12 @@ def recommend_dept(question):
             )
             break
         
-        except ServerError:
-            if attempt == 2:
+        except Exception as e:
+            if not _is_retryable(e) or attempt == MAX_ATTEMPTS - 1:
                 raise
             
             wait_time = 2 ** (attempt + 1)
-            print(f"Gemini 서버 오류. {wait_time}초 후 재시도합니다.")
+            print(f"Gemini 오류. {wait_time}초 후 재시도합니다.")
             time.sleep(wait_time)
     
     result = json.loads(response.text)
