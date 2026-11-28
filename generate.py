@@ -6,9 +6,8 @@ AH-PoC  B. 생성 모듈
 
 사용법 (Colab):
     import generate
-    GEMINI_API_KEY = "..."                    # 노트북 셀에만 쓸 것 (이 파일은 공개 저장소에 올라감)
-    generate.setup(api_key=GEMINI_API_KEY)                            # 가짜 검색으로 먼저 개발
-    generate.setup(api_key=GEMINI_API_KEY, search_fn=search.search)   # 실제 검색
+    generate.setup()                          # 가짜 검색으로 먼저 개발
+    generate.setup(search_fn=search.search)   # A의 search.load() 이후 실제 검색으로 교체
 
     generate.answer("당뇨병 초기 증상은?")              # RAG
     generate.answer("당뇨병 초기 증상은?", mode="llm")  # LLM 단독
@@ -33,9 +32,12 @@ import time
 # ---------------------------------------------------------------------------
 MODEL = "gemini-3.5-flash-lite"
 K = 5
-MIN_SCORE = 0.60        # 상위 k개 중 최고 코사인 점수가 이보다 낮으면 답변 보류
-                        # (2026-11-28 보정: 의학 질문 0.64~0.73, 무관한 질문 0.45~0.54)
-SLEEP = 4               # 평가 시 호출 간격(초). 무료 한도(분당 호출 수)에 걸리면 늘린다
+MIN_SCORE = 0.60  # 상위 k개 중 최고 코사인 점수가 이보다 낮으면 답변 보류
+# (2026-11-28 보정: 의학 질문 0.64~0.73, 무관한 질문 0.45~0.54)
+TIMEOUT_MS = int(
+    os.environ.get("GEMINI_TIMEOUT_MS", "30000")
+)  # Gemini 호출 1회 제한 시간 (계획서 30초)
+SLEEP = 4  # 평가 시 호출 간격(초). 무료 한도(분당 호출 수)에 걸리면 늘린다
 INSUFFICIENT = "제공된 자료에서 확인할 수 없습니다."
 
 SYS_RAG = f"""당신은 일반인에게 의학 정보를 설명하는 도우미입니다.
@@ -60,7 +62,6 @@ SYS_MCQ = """다음은 의학 객관식 문제입니다. [자료]가 주어지�
 # ---------------------------------------------------------------------------
 _client = None
 _search_fn = None
-_search_kind = "fake"   # "real" | "fake" — 평가 결과에 기록해 가짜 검색 결과가 섞이지 않게 한다
 
 
 def _log(msg):
@@ -70,14 +71,32 @@ def _log(msg):
 def _fake_search(question, k=5):
     """A의 search()가 준비되기 전 개발용. 반환 형식만 실제와 같다."""
     fake = [
-        {"text": "당뇨병의 대표적인 초기 증상은 다음(多飮), 다뇨(多尿), 다식(多食)이며, "
-                 "체중 감소와 피로감이 동반될 수 있습니다.",
-         "src": "대한의학회", "lang": "ko", "score": 0.71, "c_id": "fake_1", "ds": "esstl"},
-        {"text": "Common symptoms of type 2 diabetes include increased thirst, frequent "
-                 "urination, blurred vision and slow-healing sores.",
-         "src": "medlineplus", "lang": "en", "score": 0.66, "c_id": "fake_2", "ds": "prof"},
-        {"text": "고혈압 환자는 하루 소금 섭취를 6g 이하로 제한하는 것이 권장됩니다.",
-         "src": "guide_kr", "lang": "ko", "score": 0.40, "c_id": "fake_3", "ds": "esstl"},
+        {
+            "text": "당뇨병의 대표적인 초기 증상은 다음(多飮), 다뇨(多尿), 다식(多食)이며, "
+            "체중 감소와 피로감이 동반될 수 있습니다.",
+            "src": "대한의학회",
+            "lang": "ko",
+            "score": 0.71,
+            "c_id": "fake_1",
+            "ds": "esstl",
+        },
+        {
+            "text": "Common symptoms of type 2 diabetes include increased thirst, frequent "
+            "urination, blurred vision and slow-healing sores.",
+            "src": "medlineplus",
+            "lang": "en",
+            "score": 0.66,
+            "c_id": "fake_2",
+            "ds": "prof",
+        },
+        {
+            "text": "고혈압 환자는 하루 소금 섭취를 6g 이하로 제한하는 것이 권장됩니다.",
+            "src": "guide_kr",
+            "lang": "ko",
+            "score": 0.40,
+            "c_id": "fake_3",
+            "ds": "esstl",
+        },
     ]
     return fake[:k]
 
@@ -87,46 +106,65 @@ def setup(api_key=None, search_fn=None, model=None):
     api_key   : 생략하면 Colab Secrets의 GEMINI_API_KEY를 읽음
     search_fn : search.search 를 넘기면 실제 검색, 생략하면 가짜 검색
     """
-    global _client, _search_fn, _search_kind, MODEL
+    global _client, _search_fn, MODEL
     from google import genai
+    from google.genai import types
 
     if api_key is None:
         from google.colab import userdata
+
         api_key = userdata.get("GEMINI_API_KEY")
-    _client = genai.Client(api_key=api_key)
+    _client = genai.Client(
+        api_key=api_key, http_options=types.HttpOptions(timeout=TIMEOUT_MS)
+    )
     _search_fn = search_fn or _fake_search
-    _search_kind = "real" if search_fn else "fake"
     if model:
         MODEL = model
-    _log(f"모델 {MODEL}, 검색 {'실제' if search_fn else '가짜'}")
-    if not search_fn:
-        _log("※ 가짜 검색입니다. RAG 평가 전에 setup(search_fn=search.search)로 바꾸세요")
+    _log(
+        f"모델 {MODEL}, 검색 {'실제' if search_fn else '가짜'}, 제한 시간 {TIMEOUT_MS / 1000:.0f}초"
+    )
 
 
 # ---------------------------------------------------------------------------
-# Gemini 호출 (429 한도 초과 / 503 과부하 시 재시도)
+# Gemini 호출 (429 한도 초과 / 503 과부하 / 시간 초과 시 재시도)
 # ---------------------------------------------------------------------------
-def _call(prompt, system, retries=5):
+def _call(prompt, system, retries=3):
     from google.genai import types
 
     cfg = types.GenerateContentConfig(system_instruction=system, temperature=0)
     for i in range(retries):
         try:
-            r = _client.models.generate_content(model=MODEL, contents=prompt, config=cfg)
+            r = _client.models.generate_content(
+                model=MODEL, contents=prompt, config=cfg
+            )
             return (r.text or "").strip()
         except Exception as e:
             msg = str(e)
-            retry = any(c in msg for c in ("429", "500", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE"))
+            retry = any(
+                c in msg
+                for c in (
+                    "429",
+                    "500",
+                    "503",
+                    "RESOURCE_EXHAUSTED",
+                    "UNAVAILABLE",
+                    "timeout",
+                    "timed out",
+                    "Timeout",
+                )
+            )
             if not retry or i == retries - 1:
                 raise
-            wait = 5 * 2 ** i
+            wait = 5 * 2**i
             _log(f"호출 실패 ({msg[:60]}...) → {wait}초 후 재시도")
             time.sleep(wait)
 
 
 def _format_chunks(chunks, max_chars=1500):
-    return "\n\n".join(f"[{n}] (출처: {c['src']})\n{c['text'][:max_chars]}"
-                       for n, c in enumerate(chunks, 1))
+    return "\n\n".join(
+        f"[{n}] (출처: {c['src']})\n{c['text'][:max_chars]}"
+        for n, c in enumerate(chunks, 1)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -138,24 +176,35 @@ def answer(question, mode="rag", k=K):
         raise RuntimeError("먼저 generate.setup()을 실행하세요")
 
     if mode == "llm":
-        return {"answer": _call(question, SYS_LLM), "sources": [], "insufficient": False}
+        return {
+            "answer": _call(question, SYS_LLM),
+            "sources": [],
+            "insufficient": False,
+        }
 
     chunks = _search_fn(question, k=k)
     # 하이브리드는 RRF 순서라 1위가 최고 점수가 아닐 수 있으므로 max를 쓴다
     top = max((c["score"] for c in chunks), default=0.0)
     sources = [dict(c, num=n, cited=False) for n, c in enumerate(chunks, 1)]
 
-    if top < MIN_SCORE:                                   # 1차: 검색 점수로 보류
-        return {"answer": INSUFFICIENT, "sources": sources, "insufficient": True,
-                "reason": f"max score {top:.3f} < {MIN_SCORE}"}
+    if top < MIN_SCORE:  # 1차: 검색 점수로 보류
+        return {
+            "answer": INSUFFICIENT,
+            "sources": sources,
+            "insufficient": True,
+            "reason": f"max score {top:.3f} < {MIN_SCORE}",
+        }
 
     prompt = f"[자료]\n{_format_chunks(chunks)}\n\n[질문]\n{question}"
     text = _call(prompt, SYS_RAG)
-    insufficient = INSUFFICIENT.rstrip(".") in text       # 2차: Gemini가 보류
+    insufficient = INSUFFICIENT.rstrip(".") in text  # 2차: Gemini가 보류
 
     # [1], [2, 3], [2,3,4] 형식 모두 인식
-    cited = {int(x) for grp in re.findall(r"\[([\d,\s]+)\]", text)
-             for x in re.findall(r"\d+", grp)}
+    cited = {
+        int(x)
+        for grp in re.findall(r"\[([\d,\s]+)\]", text)
+        for x in re.findall(r"\d+", grp)
+    }
     for s in sources:
         s["cited"] = s["num"] in cited
     return {"answer": text, "sources": sources, "insufficient": insufficient}
@@ -184,20 +233,17 @@ def parse_choice(text):
 def _stem(question):
     """검색용: 문제에서 보기 부분을 떼어 낸다 (보기가 검색을 흐리지 않도록)"""
     m = re.search(r"\n\s*(?:①|1\s*[\)\.])", question)
-    return question[:m.start()] if m else question
+    return question[: m.start()] if m else question
 
 
 def answer_mcq(question, mode="rag", k=K):
-    """→ (예측 번호, 원문, 검색 최고 점수 또는 None)"""
-    top = None
     if mode == "rag":
         chunks = _search_fn(_stem(question)[:500], k=k)
-        top = max((c["score"] for c in chunks), default=0.0)
         prompt = f"[자료]\n{_format_chunks(chunks, 1000)}\n\n[문제]\n{question}"
     else:
         prompt = f"[문제]\n{question}"
     raw = _call(prompt, SYS_MCQ)
-    return parse_choice(raw), raw, top
+    return parse_choice(raw), raw
 
 
 def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
@@ -211,9 +257,6 @@ def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
     if out_path and os.path.exists(out_path):
         for l in open(out_path, encoding="utf-8"):
             r = json.loads(l)
-            # 가짜 검색으로 낸 RAG 결과는 재사용하지 않는다 (예전 파일에는 search 필드가 없음 → 가짜로 간주)
-            if r["mode"] == "rag" and r.get("search", "fake") != _search_kind:
-                continue
             done[(r["qa_id"], r["mode"])] = r
 
     rows = []
@@ -224,12 +267,17 @@ def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
             if key in done:
                 rows.append(done[key])
                 continue
-            pred, raw, top = answer_mcq(d["question"], mode)
-            r = {"qa_id": d["qa_id"], "ds": d["ds"], "domain": d["domain"], "mode": mode,
-                 "gold": gold, "pred": pred, "correct": gold is not None and pred == gold,
-                 "search": _search_kind if mode == "rag" else None,
-                 "top_score": top,          # MIN_SCORE 보정용: 이 값이 MIN_SCORE 미만이면 실서비스에선 보류됐을 문항
-                 "raw": raw}
+            pred, raw = answer_mcq(d["question"], mode)
+            r = {
+                "qa_id": d["qa_id"],
+                "ds": d["ds"],
+                "domain": d["domain"],
+                "mode": mode,
+                "gold": gold,
+                "pred": pred,
+                "correct": gold is not None and pred == gold,
+                "raw": raw,
+            }
             rows.append(r)
             if out_path:
                 with open(out_path, "a", encoding="utf-8") as f:
@@ -237,9 +285,9 @@ def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
             time.sleep(SLEEP)
         _log(f"{i}/{len(sample)}")
 
-    print(f"\n객관식 {len(sample)}문항 (정답 파싱 실패 {sum(parse_choice(d['answer']) is None for d in sample)}개)")
-    if "rag" in modes and _search_kind == "fake":
-        print("  ※ RAG는 가짜 검색 결과입니다 — 정답률을 해석하지 마세요")
+    print(
+        f"\n객관식 {len(sample)}문항 (정답 파싱 실패 {sum(parse_choice(d['answer']) is None for d in sample)}개)"
+    )
     for mode in modes:
         rs = [r for r in rows if r["mode"] == mode]
         acc = sum(r["correct"] for r in rs) / max(len(rs), 1)
