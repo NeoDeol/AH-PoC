@@ -83,3 +83,15 @@ body.dark-mode {
 .chat-container.dark input:checked + .slider {
   background-color: #4f6282;
 }
+/* 다크모드 병원 추천 버튼 */
+.chat-container.dark .offer-btn {
+  background: #2c2c2c;
+  border-color: #5e7399;
+  color: #bfdbfe;
+}
+
+.chat-container.dark .offer-btn.primary {
+  background: #4f6282;
+  border-color: transparent;
+  color: #ffffff;
+}

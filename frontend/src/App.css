@@ -453,3 +453,45 @@ input[type="range"]::-moz-range-thumb {
   border: none;
   cursor: pointer;
 }
+/* 봇 말풍선 + 아래 버튼을 세로로 묶는 영역 */
+.bot-content {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  max-width: calc(90% - 48px);
+}
+
+.bot-content .bot-message {
+  max-width: 100%;
+}
+
+/* 근처 병원 추천 여부 버튼 */
+.offer-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: -5px;
+  margin-bottom: 15px;
+}
+
+.offer-btn {
+  border: 1px solid #5478c4;
+  background: #ffffff;
+  color: #5478c4;
+  border-radius: 20px;
+  padding: 8px 16px;
+  font-weight: bold;
+  cursor: pointer;
+  transition: opacity 0.2s;
+}
+
+.offer-btn.primary {
+  background: linear-gradient(135deg, #63b3b8 0%, #5478c4 100%);
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.offer-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
