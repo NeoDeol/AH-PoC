@@ -25,6 +25,7 @@ function App() {
 
   // 스크롤 자동 이동을 위한 Ref
   const messagesEndRef = useRef(null);
+  const fillPercent = ((fontSize - 12) / (24 - 12)) * 100;
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -159,6 +160,7 @@ function App() {
                   max="24"
                   value={fontSize}
                   onChange={(e) => setFontSize(Number(e.target.value))}
+                  style={{ '--fill': `${fillPercent}%` }}
                 />
               </div>
             </div>

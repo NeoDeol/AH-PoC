@@ -14,7 +14,7 @@ body.dark-mode {
 }
 
 .chat-container.dark .user-message {
-  background-color: #4a4238;
+  background-color: #2c2c2c;
   color: #f1f1f1;
 }
 
@@ -76,7 +76,7 @@ body.dark-mode {
 
 .chat-container.dark #send-button:hover {
   background-color: #5e7399;
-  color: #e2c290;
+  color: #bfdbfe;
 }
 
 /* 다크모드 설정 토글 스위치 활성 색상 (선택) */

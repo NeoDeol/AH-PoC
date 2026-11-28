@@ -145,8 +145,10 @@ body {
 }    
 
 #send-button {
-  background-color: #374862;
-  color: white;
+  background: linear-gradient(135deg, #63b3b8 0%, #5478c4 100%);
+  color: #ffffff;
+  border: none;
+  transition: all 0.2s ease;
   border: none;
   border-radius: 25px;
   padding: 0 25px;
@@ -158,7 +160,7 @@ body {
 
 #send-button:hover {
   background-color: #374862;
-  color: #d2b282;
+  color: #bfdbfe;
 }
 
 .typing-indicator {
@@ -400,4 +402,54 @@ input:checked + .slider:before {
   max-width: calc(90% - 48px);
   word-break: break-word;
   padding: 10px 15px;
+}
+
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #63b3b8 0%, #5478c4 100%);
+  outline: none;
+  cursor: pointer;
+}
+
+input[type="range"] {
+  --fill: 50%;
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    #63b3b8 0%,
+    #5478c4 var(--fill),
+    #e5e7eb var(--fill),
+    #e5e7eb 100%
+  );
+  border: 1px solid #d1d5db;
+  outline: none;
+  cursor: pointer;
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #5478c4;
+  border: none;
+  cursor: pointer;
+}
+
+input[type="range"]::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #5478c4;
+  border: none;
+  cursor: pointer;
 }
