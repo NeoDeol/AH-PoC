@@ -16,7 +16,7 @@ AH-PoC  B. 생성 모듈
                       out_path="/content/drive/MyDrive/AH-PoC/eval_b.jsonl")
 
 반환 형식 (계획서 §6):
-    answer() → {"answer", "sources", "insufficient"}
+    answer() → {"answer", "sources", "insufficient", "top_score"}
     - sources: search() 결과 청크에 번호 "num"(1부터)과 "cited"(답변에서 인용됐는지)를 붙인 것
                C 역할이 이 청크로 evidence_type()을 계산하고 화면에 표시한다
 """
@@ -62,6 +62,9 @@ SYS_MCQ = """다음은 의학 객관식 문제입니다. [자료]가 주어지�
 # ---------------------------------------------------------------------------
 _client = None
 _search_fn = None
+_search_kind = (
+    "fake"  # "real" | "fake" — 평가 결과에 기록해 가짜 검색 결과가 섞이지 않게 한다
+)
 
 
 def _log(msg):
@@ -103,26 +106,34 @@ def _fake_search(question, k=5):
 
 def setup(api_key=None, search_fn=None, model=None):
     """
-    api_key   : 생략하면 Colab Secrets의 GEMINI_API_KEY를 읽음
+    api_key   : 생략하면 환경변수 → Colab Secrets 순으로 GEMINI_API_KEY를 찾음
+                (VS Code에서 Colab을 쓰면 Secrets를 읽을 수 없으므로 환경변수나 직접 전달)
     search_fn : search.search 를 넘기면 실제 검색, 생략하면 가짜 검색
     """
-    global _client, _search_fn, MODEL
+    global _client, _search_fn, _search_kind, MODEL
     from google import genai
     from google.genai import types
 
     if api_key is None:
-        from google.colab import userdata
+        api_key = os.environ.get("GEMINI_API_KEY")
+    if api_key is None:
+        from google.colab import userdata  # Secrets는 선택 사항
 
         api_key = userdata.get("GEMINI_API_KEY")
     _client = genai.Client(
         api_key=api_key, http_options=types.HttpOptions(timeout=TIMEOUT_MS)
     )
     _search_fn = search_fn or _fake_search
+    _search_kind = "real" if search_fn else "fake"
     if model:
         MODEL = model
     _log(
         f"모델 {MODEL}, 검색 {'실제' if search_fn else '가짜'}, 제한 시간 {TIMEOUT_MS / 1000:.0f}초"
     )
+    if not search_fn:
+        _log(
+            "※ 가짜 검색입니다. RAG 평가 전에 setup(search_fn=search.search)로 바꾸세요"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -171,7 +182,8 @@ def _format_chunks(chunks, max_chars=1500):
 # 답변 생성
 # ---------------------------------------------------------------------------
 def answer(question, mode="rag", k=K):
-    """mode: "rag" | "llm" → {"answer", "sources", "insufficient"}"""
+    """mode: "rag" | "llm" → {"answer", "sources", "insufficient", "top_score"}
+    top_score: 검색 상위 k개 중 최고 코사인 (llm 모드는 None). MIN_SCORE 재보정용"""
     if _client is None:
         raise RuntimeError("먼저 generate.setup()을 실행하세요")
 
@@ -180,6 +192,7 @@ def answer(question, mode="rag", k=K):
             "answer": _call(question, SYS_LLM),
             "sources": [],
             "insufficient": False,
+            "top_score": None,
         }
 
     chunks = _search_fn(question, k=k)
@@ -192,6 +205,7 @@ def answer(question, mode="rag", k=K):
             "answer": INSUFFICIENT,
             "sources": sources,
             "insufficient": True,
+            "top_score": top,
             "reason": f"max score {top:.3f} < {MIN_SCORE}",
         }
 
@@ -207,7 +221,12 @@ def answer(question, mode="rag", k=K):
     }
     for s in sources:
         s["cited"] = s["num"] in cited
-    return {"answer": text, "sources": sources, "insufficient": insufficient}
+    return {
+        "answer": text,
+        "sources": sources,
+        "insufficient": insufficient,
+        "top_score": top,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -237,13 +256,16 @@ def _stem(question):
 
 
 def answer_mcq(question, mode="rag", k=K):
+    """→ (예측 번호, 원문, 검색 최고 점수 또는 None)"""
+    top = None
     if mode == "rag":
         chunks = _search_fn(_stem(question)[:500], k=k)
+        top = max((c["score"] for c in chunks), default=0.0)
         prompt = f"[자료]\n{_format_chunks(chunks, 1000)}\n\n[문제]\n{question}"
     else:
         prompt = f"[문제]\n{question}"
     raw = _call(prompt, SYS_MCQ)
-    return parse_choice(raw), raw
+    return parse_choice(raw), raw, top
 
 
 def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
@@ -257,6 +279,9 @@ def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
     if out_path and os.path.exists(out_path):
         for l in open(out_path, encoding="utf-8"):
             r = json.loads(l)
+            # 가짜 검색으로 낸 RAG 결과는 재사용하지 않는다 (search 필드가 없는 예전 파일 → 가짜로 간주)
+            if r["mode"] == "rag" and r.get("search", "fake") != _search_kind:
+                continue
             done[(r["qa_id"], r["mode"])] = r
 
     rows = []
@@ -267,7 +292,7 @@ def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
             if key in done:
                 rows.append(done[key])
                 continue
-            pred, raw = answer_mcq(d["question"], mode)
+            pred, raw, top = answer_mcq(d["question"], mode)
             r = {
                 "qa_id": d["qa_id"],
                 "ds": d["ds"],
@@ -276,6 +301,8 @@ def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
                 "gold": gold,
                 "pred": pred,
                 "correct": gold is not None and pred == gold,
+                "search": _search_kind if mode == "rag" else None,
+                "top_score": top,  # MIN_SCORE 보정용 (compare.threshold)
                 "raw": raw,
             }
             rows.append(r)
@@ -288,6 +315,8 @@ def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
     print(
         f"\n객관식 {len(sample)}문항 (정답 파싱 실패 {sum(parse_choice(d['answer']) is None for d in sample)}개)"
     )
+    if "rag" in modes and _search_kind == "fake":
+        print("  ※ RAG는 가짜 검색 결과입니다 — 정답률을 해석하지 마세요")
     for mode in modes:
         rs = [r for r in rows if r["mode"] == mode]
         acc = sum(r["correct"] for r in rs) / max(len(rs), 1)
