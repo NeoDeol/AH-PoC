@@ -306,7 +306,34 @@ CONFIGS = {
     "gen_retrieve": ({"mode": "hybrid"}, "bm25s"),
     "gen_retrieve_morph": ({"mode": "hybrid"}, "morph"),
     "gen_retrieve_dense": ({"mode": "dense"}, None),   # dense + Gemini 확장 (BM25 없음)
+    # 확장 검색어 결과를 합치는 방식 비교 (--replay-queries 필수, Gemini 호출 없음)
+    #   gen_retrieve_*  : 현재 방식. 검색어마다 top-5 → 같은 청크는 최고 코사인 → 코사인순
+    #   gen_rrf_morph   : 검색어마다 top-10 → RRF로 합침 (검색어 간 코사인 척도 차이를 안 씀)
+    #   gen_rerank_morph: 검색어마다 top-10 합집합 → 원 질문 기준 bge-reranker-v2-m3 점수순
+    "gen_rrf_morph": ({"mode": "hybrid"}, "morph"),
+    "gen_rerank_morph": ({"mode": "hybrid"}, "morph"),
 }
+MERGE = {"gen_rrf_morph": "rrf", "gen_rerank_morph": "rerank"}
+MERGE_DEPTH = 10
+
+
+def _merge_retrieve(search, q, queries, kwargs, strategy, ce=None, k=K_MAIN):
+    lists = [search.search(qq, k=MERGE_DEPTH, **kwargs) for qq in queries]
+    by_id = {}
+    for lst in lists:
+        for c in lst:
+            by_id.setdefault(c["id"], c)
+    if strategy == "rrf":
+        fused = {}
+        for lst in lists:
+            for r, c in enumerate(lst):
+                fused[c["id"]] = fused.get(c["id"], 0.0) + 1.0 / (search.RRF_K + r + 1)
+        order = sorted(fused, key=lambda i: (-fused[i], i))
+    else:
+        ids = list(by_id)
+        sc = ce.predict([(q, by_id[i]["text"]) for i in ids], batch_size=16, show_progress_bar=False)
+        order = [i for _, i in sorted(zip((-float(s) for s in sc), ids))]
+    return [by_id[i] for i in order[:k]]
 
 
 def _is_gen(cfg):
@@ -358,6 +385,13 @@ def cmd_run(a):
         for s in sets:
             replay[s] = _read_json(_run_path(s, a.replay_queries))["queries_used"]
     orig_expand = gen.expand_query if gen else None
+    ce = None
+    if any(c in MERGE for c in todo):
+        if not replay:
+            raise ValueError("gen_rrf_morph / gen_rerank_morph 는 --replay-queries 가 필요함")
+        if any(MERGE.get(c) == "rerank" for c in todo):
+            from sentence_transformers import CrossEncoder
+            ce = CrossEncoder(RERANKER, max_length=512, device="cpu")
 
     min_score = generate.MIN_SCORE
     set_items = {s: (load_split("all", a.qa_dir) if s == "quality" else load_stability()) for s in sets}
@@ -374,7 +408,14 @@ def cmd_run(a):
         results, lat, gate, texts, queries_used = {}, {}, {}, {}, {}
         for n, (qkey, q, _) in enumerate(items, 1):
             t = time.perf_counter()
-            if _is_gen(cfg):
+            if cfg in MERGE:
+                first = search.search(q, k=K_MAIN, **kwargs)
+                top = max((c["score"] for c in first), default=0.0)
+                saved = replay[set_name].get(qkey)
+                qs = list(saved) if (saved and top >= min_score) else [q]
+                chunks = _merge_retrieve(search, q, qs, kwargs, MERGE[cfg], ce)
+                queries_used[qkey] = qs
+            elif _is_gen(cfg):
                 if replay:
                     saved = replay[set_name].get(qkey)
                     gen.expand_query = lambda qq, s=saved: list(s) if s else [qq]
@@ -810,6 +851,199 @@ def cmd_gate_diag(a):
     _log(f"저장: {OUT_DIR / 'report_gate_diag.md'}")
 
 
+# ---------------------------------------------------------------------------
+# gate-eval: 보류 기준 후보 비교
+#   양성(답해야 함) = dev 질문 중 풀에 관련 청크(≥1)가 있는 것
+#   음성(보류해야 함) = eval/offtopic_set.json (nonmed: 비의학, near: 의학처럼 보이지만 근거 없음)
+#   (a) 양성/음성을 가르는 정도: AUC (점수형 후보), 선택한 임계값에서 양성 보류율·음성 통과율
+#   (b) 안정성셋에서 그룹 내 판정 뒤집힘 비율 (임계값은 안정성셋을 보지 않고 dev+무관 질문으로만 정함)
+#   후보
+#     maxcos    : 원 질문 dense top-1 코사인 (현재 기준. 0.60과 재선정 임계값 두 줄)
+#     rerank    : bge-reranker-v2-m3 점수의 최댓값 (dense top-10 대상)
+#     two_stage : maxcos가 lo 미만이면 보류, hi 이상이면 답변, 가운데는 Gemini(RAG 답변 프롬프트 그대로)가
+#                 '자료에서 확인할 수 없음'이라고 하면 보류. lo = 양성 점수 5% 분위, hi = 음성 점수 95% 분위
+# ---------------------------------------------------------------------------
+OFFTOPIC_PATH = EVAL_DIR / "offtopic_set.json"
+RERANKER = "BAAI/bge-reranker-v2-m3"
+
+
+def _auc(pos, neg):
+    from sklearn.metrics import roc_auc_score
+    return float(roc_auc_score([1] * len(pos) + [0] * len(neg), list(pos) + list(neg)))
+
+
+def _auc_ci(pos, neg, n=BOOTSTRAP, seed=SEED):
+    rng = np.random.default_rng(seed)
+    pos, neg = np.asarray(pos), np.asarray(neg)
+    vals = [_auc(pos[rng.integers(0, len(pos), len(pos))], neg[rng.integers(0, len(neg), len(neg))])
+            for _ in range(n)]
+    return _auc(pos, neg), float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5))
+
+
+def _best_threshold(pos, neg):
+    """균형 정확도(= (양성 통과율 + 음성 보류율)/2)가 최대인 임계값 (점수 ≥ t 이면 답변)"""
+    best = (-1, None)
+    for t in sorted(set(pos) | set(neg)):
+        ba = (np.mean(np.asarray(pos) >= t) + np.mean(np.asarray(neg) < t)) / 2
+        if ba > best[0]:
+            best = (ba, t)
+    return best[1]
+
+
+def cmd_gate_eval(a):
+    import search
+
+    # ---- 질의 모으기
+    items = load_split("dev", a.qa_dir)
+    model_j = _default_model()
+    judg = load_judgments(model_j)
+    qruns = load_runs("quality")
+    pos_q, no_rel = [], 0
+    for qkey, q, rec in items:
+        qh = sha1(rec["question"])
+        hs = {c["h"] for r in qruns.values() for c in r["results"].get(qkey, [])[:K_EVAL]}
+        if any((judg.get((qh, h)) or 0) >= 1 for h in hs):
+            pos_q.append(q)
+        else:
+            no_rel += 1
+    off = _read_json(OFFTOPIC_PATH)["items"]
+    neg_q = [(x["text"], x["kind"]) for x in off]
+    st = _read_json(STABILITY_PATH)
+    stab = [(g["gid"], [g["base"]] + g["variants"]) for g in st["groups"]]
+    all_q = list(dict.fromkeys(pos_q + [t for t, _ in neg_q] + [t for _, ts in stab for t in ts]))
+
+    # ---- 특징 계산 (캐시)
+    feat_path = OUT_DIR / "gate_features.json"
+    feats = _read_json(feat_path, {})
+    todo = [q for q in all_q if sha1(q) not in feats or "rr" not in feats[sha1(q)]]
+    if todo:
+        search.load(a.data_dir, use_bm25=False)
+        from sentence_transformers import CrossEncoder
+        ce = CrossEncoder(RERANKER, max_length=a.rr_max_len, device="cpu")
+        _log(f"특징 계산 {len(todo)}개 질의 (리랭커 {RERANKER}, max_length {a.rr_max_len})")
+        t0 = time.time()
+        for n, q in enumerate(todo, 1):
+            res = search.search(q, k=K_EVAL, mode="dense")
+            rr = ce.predict([(q, r["text"]) for r in res], batch_size=10, show_progress_bar=False)
+            feats[sha1(q)] = {"cos": [r["score"] for r in res], "ids": [r["id"] for r in res],
+                              "src": [r["src"] for r in res], "rr": [round(float(x), 5) for x in rr]}
+            if n % 25 == 0:
+                _log(f"  {n}/{len(todo)} ({time.time() - t0:.0f}초)")
+                _write_json(feat_path, feats)
+        _write_json(feat_path, feats)
+
+    def score(q, kind):
+        f = feats[sha1(q)]
+        return max(f["cos"][:K_MAIN]) if kind == "maxcos" else max(f["rr"])
+
+    # ---- 2단계 기준의 가운데 구간: Gemini 판정 (캐시, 일일 한도에 걸리면 멈추고 '대기'로 표시)
+    pos_s = [score(q, "maxcos") for q in pos_q]
+    neg_s = [score(t, "maxcos") for t, _ in neg_q]
+    lo, hi = float(np.percentile(pos_s, 5)), float(np.percentile(neg_s, 95))
+    if lo > hi:
+        lo, hi = hi, lo
+    llm_path = OUT_DIR / f"gate_eval_llm_{model_j}.jsonl"
+    llm = {}
+    if llm_path.exists():
+        with open(llm_path, encoding="utf-8") as f:
+            for line in f:
+                d = json.loads(line)
+                llm[d["qh"]] = d["insufficient"]
+    mid = [q for q in all_q if lo <= score(q, "maxcos") < hi]
+    need = [q for q in mid if sha1(q) not in llm]
+    _log(f"2단계 가운데 구간 [{lo:.3f}, {hi:.3f}): {len(mid)}개 질의, Gemini 판정 필요 {len(need)}개")
+    if need and not a.no_llm:
+        if not getattr(search, "_texts", None):
+            search.load(a.data_dir, use_bm25=False)
+        gen = setup_gemini(a.model)
+        with open(llm_path, "a", encoding="utf-8") as fout:
+            for q in need:
+                f = feats[sha1(q)]
+                chunks = [{"text": search._texts[i], "src": search._meta["src"][i]} for i in f["ids"][:K_MAIN]]
+                try:
+                    text = gen._call(f"[자료]\n{gen._format_chunks(chunks)}\n\n[질문]\n{q}", gen.SYS_RAG)
+                except Exception as e:
+                    if "per day" in str(e) or "PerDay" in str(e):
+                        _log("Gemini 일일 한도 초과 → 남은 판정은 '대기'로 두고 계속")
+                        break
+                    raise
+                ins = gen.INSUFFICIENT.rstrip(".") in text
+                llm[sha1(q)] = ins
+                fout.write(json.dumps({"qh": sha1(q), "insufficient": ins, "answer": text},
+                                      ensure_ascii=False) + "\n")
+                fout.flush()
+                time.sleep(a.sleep)
+
+    # ---- 후보별 판정 함수: q → True(보류) / False(답변) / None(대기)
+    rr_t = _best_threshold([score(q, "rerank") for q in pos_q], [score(t, "rerank") for t, _ in neg_q])
+    cos_t = _best_threshold(pos_s, neg_s)
+
+    def two_stage(q):
+        s = score(q, "maxcos")
+        if s < lo:
+            return True
+        if s >= hi:
+            return False
+        return llm.get(sha1(q))
+
+    cands = [
+        ("항상 답변 (참고)", None, lambda q: False),
+        ("maxcos ≥ 0.60 (현재)", "maxcos", lambda q: score(q, "maxcos") < 0.60),
+        (f"maxcos ≥ {cos_t:.3f} (재선정)", "maxcos", lambda q: score(q, "maxcos") < cos_t),
+        (f"rerank ≥ {rr_t:.3f}", "rerank", lambda q: score(q, "rerank") < rr_t),
+        (f"2단계: maxcos <{lo:.3f} 보류 / ≥{hi:.3f} 답변 / 가운데 Gemini", None, two_stage),
+    ]
+    excl = {str(x) for x in a.exclude.split(",") if x}
+
+    def rate(vals):
+        v = [x for x in vals if x is not None]
+        return (f"{np.mean(v):.2f}" if v else "-") + (f" (대기 {len(vals) - len(v)})" if len(v) < len(vals) else "")
+
+    def flip(groups):
+        dec = [[fn(t) for t in ts] for _, ts in groups]
+        done = [d for d in dec if None not in d]
+        if not done:
+            return "-"
+        m, lo_, hi_ = bootstrap_ci([float(len(set(d)) > 1) for d in done])
+        return f"{m:.2f} [{lo_:.2f}, {hi_:.2f}]" + (f" (n={len(done)})" if len(done) < len(dec) else "")
+
+    lines = [f"## 보류 기준 비교", "",
+             f"양성 = dev 질문 중 풀에 관련 청크가 있는 {len(pos_q)}개 (없는 {no_rel}개 제외) / "
+             f"음성 = 무관 질문 {len(neg_q)}개 (비의학 {sum(k == 'nonmed' for _, k in neg_q)}, "
+             f"의학 유사 {sum(k == 'near' for _, k in neg_q)}) / 안정성셋 {len(stab)}그룹",
+             "임계값은 dev+무관 질문의 균형 정확도 최대로 정함(안정성셋은 보지 않음). "
+             "음성이 40개뿐이라 임계값·통과율은 낙관적일 수 있음.", "",
+             "| 기준 | AUC (전체 음성) | AUC (의학 유사만) | 양성 보류율 ↓ | 비의학 통과율 ↓ | 의학 유사 통과율 ↓ | "
+             "뒤집힘 ↓ | 뒤집힘 (정보 추가 그룹 제외) |",
+             "|---|---|---|---|---|---|---|---|"]
+    near = [t for t, k in neg_q if k == "near"]
+    nonmed = [t for t, k in neg_q if k == "nonmed"]
+    sub = [g for g in stab if str(g[0]) not in excl]
+    for name, sk, fn in cands:
+        if sk:
+            ps = [score(q, sk) for q in pos_q]
+            auc_all = _fmt(*_auc_ci(ps, [score(t, sk) for t, _ in neg_q]))
+            auc_near = _fmt(*_auc_ci(ps, [score(t, sk) for t in near]))
+        else:
+            auc_all = auc_near = "-"
+        lines.append(f"| {name} | {auc_all} | {auc_near} | {rate([fn(q) for q in pos_q])} | "
+                     f"{rate([None if fn(t) is None else not fn(t) for t in nonmed])} | "
+                     f"{rate([None if fn(t) is None else not fn(t) for t in near])} | {flip(stab)} | {flip(sub)} |")
+    lines += ["", f"2단계 가운데 구간에 든 질의: {len(mid)}개 (Gemini 판정 완료 {len(mid) - len([q for q in mid if sha1(q) not in llm])}개). "
+              "가운데 구간 판정은 원 질문 dense top-5 청크로 서비스의 RAG 답변 프롬프트를 그대로 호출한 결과.",
+              "", "점수 분포 (중앙값 [최소, 최대])", "",
+              "| 점수 | 양성 | 비의학 | 의학 유사 | 안정성셋 |", "|---|---|---|---|---|"]
+    for sk in ("maxcos", "rerank"):
+        def d(qs):
+            v = [score(q, sk) for q in qs]
+            return f"{np.median(v):.3f} [{min(v):.3f}, {max(v):.3f}]"
+        lines.append(f"| {sk} | {d(pos_q)} | {d(nonmed)} | {d(near)} | {d([t for _, ts in stab for t in ts])} |")
+    text = "\n".join(lines)
+    print(text)
+    (OUT_DIR / "report_gate_eval.md").write_text(text + "\n", encoding="utf-8")
+    _log(f"저장: {OUT_DIR / 'report_gate_eval.md'}")
+
+
 def _default_model():
     from dotenv import load_dotenv
 
@@ -917,9 +1151,17 @@ def main(argv=None):
     s.add_argument("--exclude", default="12,23,31,39", help="변형이 정보를 덧붙인 그룹 (별도 행으로 제외 집계)")
     s.add_argument("--sleep", type=float, default=2)
 
+    s = sub.add_parser("gate-eval"); common(s)
+    s.add_argument("--data-dir", required=True)
+    s.add_argument("--rr-max-len", type=int, default=512)
+    s.add_argument("--exclude", default="12,23,31,39")
+    s.add_argument("--no-llm", action="store_true", help="2단계 가운데 구간의 Gemini 판정을 건너뜀 ('대기'로 표시)")
+    s.add_argument("--sleep", type=float, default=2)
+
     a = p.parse_args(argv)
     {"sample": cmd_sample, "stability-gen": cmd_stability_gen, "run": cmd_run, "judge": cmd_judge,
-     "report": cmd_report, "export-csv": cmd_export_csv, "gate-diag": cmd_gate_diag}[a.cmd](a)
+     "report": cmd_report, "export-csv": cmd_export_csv, "gate-diag": cmd_gate_diag,
+     "gate-eval": cmd_gate_eval}[a.cmd](a)
 
 
 if __name__ == "__main__":
