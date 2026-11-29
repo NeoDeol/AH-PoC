@@ -10,6 +10,7 @@ import {
   MOCK_DEPT,
   MOCK_HOSPITALS,
   formatAnswerWithSources,
+  hasMoreSourceDetail,
   formatDeptRecommendation,
   formatHospitals,
   canOfferHospitals,
@@ -130,12 +131,10 @@ function App() {
         data = await response.json();
       }
 
+      const insufficient = Boolean(data.insufficient);
+      const deptText = formatDeptRecommendation(data.hospital);
       const botText =
-        formatAnswerWithSources(
-          data.answer,
-          Boolean(data.insufficient),
-          data.sources
-        ) + formatDeptRecommendation(data.hospital);
+        formatAnswerWithSources(data.answer, insufficient, data.sources) + deptText;
 
       setMessages((prev) => [
         ...prev,
@@ -143,6 +142,15 @@ function App() {
           id: Date.now() + 1,
           sender: 'bot',
           text: botText,
+          // "자세한 근거 보기"를 누르면 본문 전체로 다시 그린다
+          detail: hasMoreSourceDetail(insufficient, data.sources)
+            ? {
+                fullText:
+                  formatAnswerWithSources(data.answer, insufficient, data.sources, true) +
+                  deptText,
+              }
+            : null,
+          showDetail: false,
           // 진료과가 정해졌거나 응급이면 병원 검색 버튼을 붙인다
           hospitalOffer: canOfferHospitals(data.hospital) ? data.hospital : null,
           offerAnswered: false,
@@ -168,6 +176,13 @@ function App() {
       ...prev,
       { id: Date.now() + Math.random(), sender: 'bot', text },
     ]);
+  };
+
+  // "자세한 근거 보기 / 근거 접기" 버튼
+  const toggleSourceDetail = (msgId) => {
+    setMessages((prev) =>
+      prev.map((m) => (m.id === msgId ? { ...m, showDetail: !m.showDetail } : m))
+    );
   };
 
   // "근처 병원 추천받기" 버튼 응답 처리
@@ -362,8 +377,20 @@ function App() {
                 <div className="bot-content">
                   <div
                     className="message bot-message markdown"
-                    dangerouslySetInnerHTML={renderMarkdown(msg.text)}
+                    dangerouslySetInnerHTML={renderMarkdown(
+                      msg.detail && msg.showDetail ? msg.detail.fullText : msg.text
+                    )}
                   />
+                  {msg.detail && (
+                    <div className="offer-buttons">
+                      <button
+                        className="offer-btn"
+                        onClick={() => toggleSourceDetail(msg.id)}
+                      >
+                        {msg.showDetail ? '근거 접기' : '자세한 근거 보기'}
+                      </button>
+                    </div>
+                  )}
                   {msg.hospitalOffer && !msg.offerAnswered && (
                     <div className="offer-buttons">
                       <button
