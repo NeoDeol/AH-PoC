@@ -12,6 +12,12 @@ AH-PoC  B. 생성 모듈
     generate.answer("당뇨병 초기 증상은?")              # RAG
     generate.answer("당뇨병 초기 증상은?", mode="llm")  # LLM 단독
 
+    # 챗봇 앞단: 의도 분류 + 후속 질문 재작성 (history는 최근 대화)
+    generate.route("그럼 어떻게 해야 해?", history=[
+        {"role": "user", "content": "당뇨병 초기 증상은?"},
+        {"role": "assistant", "content": "다음, 다뇨, 다식이 대표적입니다 [1]."},
+    ])  # → {"intent": "followup", "query": "당뇨병 초기에는 어떻게 관리해야 하나요?", "reply": ""}
+
     generate.evaluate("/content/data/validation_qa.jsonl", n=20,
                       out_path="/content/drive/MyDrive/AH-PoC/eval_b.jsonl")
 
@@ -65,6 +71,39 @@ SYS_QUERY = """사용자의 건강 질문을 의학 문서 검색용 검색어�
 - en: 같은 내용의 영어 검색어
 - 질문에 없는 병명을 추측해서 넣지 않습니다.
 JSON으로만 답합니다: {"ko": "...", "en": "..."}"""
+
+MSG_OFF_TOPIC = "저는 의학·건강 관련 질문만 도와드릴 수 있어요. 증상이나 질병, 치료에 대해 물어봐 주세요."
+MSG_SMALLTALK = "안녕하세요! 궁금한 증상이나 질병, 건강 정보에 대해 물어봐 주세요."
+INTENTS = ("smalltalk", "medical", "followup", "off_topic")
+HISTORY_TURNS = 6  # 분류에 넘기는 최근 메시지 수 (사용자+도우미 합쳐서, 3턴)
+
+SYS_ROUTE = """당신은 의학 정보 챗봇의 앞단에서 사용자 입력을 분류하는 라우터입니다.
+[이전 대화]와 [현재 입력]을 보고 현재 입력을 아래 4가지 중 하나로 분류합니다.
+
+- smalltalk : 인사, 감사, 작별, 챗봇에 대한 짧은 잡담 (예: "안녕", "고마워", "넌 누구야?")
+- medical   : 그 자체로 이해되는 의학·건강 질문이나 증상 호소 (예: "당뇨병 초기 증상은?", "머리가 아프고 열이 나")
+- followup  : 이전 대화를 봐야 뜻이 통하는 후속 질문 (예: "그럼 어떻게 해야 해?", "그게 무슨 뜻이야?", "아이도 그래?")
+- off_topic : 의학·건강과 무관한 요청 (예: "비트코인 시세", "파이썬 코드 짜줘", "오늘 날씨")
+
+규칙:
+1. 증상·통증·몸 상태를 말하면 짧거나 구어체여도 medical입니다 (예: "배 아파", "어지러워").
+2. 인사와 의학 질문이 섞이면 의학 쪽으로 분류합니다 (예: "고마워, 그럼 두통은?" → followup 또는 medical).
+3. "그거", "그럼", "그게" 같은 지시어가 이전 대화의 의학 주제를 가리키면 followup입니다.
+   이전 대화가 없거나 가리키는 대상이 없으면 medical로 분류하고 입력을 그대로 둡니다.
+4. 애매하면 medical로 분류합니다.
+
+query 작성:
+- medical  : 현재 입력을 그대로 씁니다.
+- followup : 이전 대화를 반영해, 대화 없이도 이해되는 독립된 한국어 질문 한 문장으로 다시 씁니다.
+             이전 대화에 나온 병명·증상은 넣되, 대화에 없는 병명을 추측해서 넣지 않습니다.
+             (예: 이전에 당뇨병 초기 증상을 이야기했고 "그럼 어떻게 해야 해?" → "당뇨병 초기에는 어떻게 관리해야 하나요?")
+- smalltalk, off_topic : 빈 문자열.
+
+reply 작성:
+- smalltalk : 한국어로 1~2문장의 짧고 친근한 응답. 의학 정보는 넣지 않고, 건강 관련 질문을 하도록 안내합니다.
+- 나머지    : 빈 문자열.
+
+JSON으로만 답합니다: {"intent": "...", "query": "...", "reply": "..."}"""
 
 SYS_MCQ = """다음은 의학 객관식 문제입니다. [자료]가 주어지면 참고하되, 최종 판단은 스스로 합니다.
 설명 없이 마지막 줄에 "정답: 번호" 형식으로만 답합니다."""
@@ -235,6 +274,62 @@ def _retrieve(question, k=K):
                 merged[key] = dict(c, query=q)
     best = sorted(merged.values(), key=lambda c: -c["score"])[:k]
     return best, top, queries
+
+
+# ---------------------------------------------------------------------------
+# 의도 분류 + 후속 질문 재작성 (라우터)
+# ---------------------------------------------------------------------------
+def _format_history(history, max_chars=500):
+    """[{"role": "user"|"assistant", "content": str}, ...] → 프롬프트용 문자열 (최근 HISTORY_TURNS개)"""
+    lines = []
+    for h in (history or [])[-HISTORY_TURNS:]:
+        role = "사용자" if h.get("role") == "user" else "도우미"
+        text = re.sub(r"\s+", " ", str(h.get("content") or "")).strip()
+        if text:
+            lines.append(f"{role}: {text[:max_chars]}")
+    return "\n".join(lines)
+
+
+def route(message, history=None):
+    """사용자 입력을 분류하고, 후속 질문이면 독립된 질문으로 다시 쓴다.
+
+    history: 최근 대화 [{"role": "user"|"assistant", "content": "..."}] (오래된 것 → 최근 순)
+    → {"intent", "query", "reply"}
+       intent: "smalltalk" | "medical" | "followup" | "off_topic"
+       query : 검색·진료과 추천에 쓸 독립된 질문 (medical/followup만. 나머지는 "")
+       reply : smalltalk / off_topic 일 때 화면에 보낼 짧은 응답
+    분류에 실패하면 medical + 원 입력으로 돌려준다 (예전 흐름과 같아짐).
+    """
+    if _client is None:
+        raise RuntimeError("먼저 generate.setup()을 실행하세요")
+
+    fallback = {"intent": "medical", "query": message, "reply": ""}
+    hist = _format_history(history)
+    prompt = f"[이전 대화]\n{hist or '(없음)'}\n\n[현재 입력]\n{message}"
+    try:
+        raw = _call(prompt, SYS_ROUTE, retries=2, json_mode=True)
+        d = json.loads(raw[raw.find("{") : raw.rfind("}") + 1])
+    except Exception as e:
+        _log(f"의도 분류 실패 → 의학 질문으로 처리 ({str(e)[:60]})")
+        return fallback
+
+    intent = str(d.get("intent") or "").strip().lower()
+    if intent not in INTENTS:
+        return fallback
+    query = str(d.get("query") or "").strip()
+    reply = str(d.get("reply") or "").strip()
+
+    if intent == "followup" and not hist:  # 이전 대화가 없으면 재작성할 근거가 없다
+        intent = "medical"
+    if intent == "medical":
+        query = message
+    elif intent == "followup":
+        query = query or message
+    elif intent == "smalltalk":
+        query, reply = "", reply or MSG_SMALLTALK
+    else:  # off_topic: 문구는 고정 (모델이 무관한 질문에 답해 버리지 않도록)
+        query, reply = "", MSG_OFF_TOPIC
+    return {"intent": intent, "query": query, "reply": reply}
 
 
 # ---------------------------------------------------------------------------
