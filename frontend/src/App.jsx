@@ -299,7 +299,11 @@ function App() {
 
   // 마크다운 HTML 변환
   const renderMarkdown = (text) => {
-    return { __html: marked.parse(text || '') };
+    // 링크는 새 탭으로 열어서 채팅 화면이 사라지지 않게 한다
+    const html = marked
+      .parse(text || '')
+      .replace(/<a href=/g, '<a target="_blank" rel="noopener noreferrer" href=');
+    return { __html: html };
   };
 
   return (
