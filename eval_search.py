@@ -305,6 +305,7 @@ CONFIGS = {
     # Gemini 확장 검색어(ko/en)로도 검색해 코사인순 병합). Gemini 호출이 들어가 품질셋은 dev만 실행.
     "gen_retrieve": ({"mode": "hybrid"}, "bm25s"),
     "gen_retrieve_morph": ({"mode": "hybrid"}, "morph"),
+    "gen_retrieve_dense": ({"mode": "dense"}, None),   # dense + Gemini 확장 (BM25 없음)
 }
 
 
@@ -350,6 +351,13 @@ def cmd_run(a):
     gen = None
     if any(_is_gen(c) for c in todo):
         gen = setup_gemini(a.model, search_fn=search.search)
+    # --replay-queries CFG: Gemini 확장 검색어를 다시 만들지 않고 CFG run에 저장된 것을 그대로 쓴다
+    # (구성 간 차이에서 확장 표현의 무작위성을 빼고, Gemini 호출도 하지 않음)
+    replay = {}
+    if a.replay_queries:
+        for s in sets:
+            replay[s] = _read_json(_run_path(s, a.replay_queries))["queries_used"]
+    orig_expand = gen.expand_query if gen else None
 
     min_score = generate.MIN_SCORE
     set_items = {s: (load_split("all", a.qa_dir) if s == "quality" else load_stability()) for s in sets}
@@ -367,13 +375,17 @@ def cmd_run(a):
         for n, (qkey, q, _) in enumerate(items, 1):
             t = time.perf_counter()
             if _is_gen(cfg):
+                if replay:
+                    saved = replay[set_name].get(qkey)
+                    gen.expand_query = lambda qq, s=saved: list(s) if s else [qq]
                 chunks, top, qs = gen._retrieve(q, k=K_MAIN)  # 서비스와 같은 k=5
+                gen.expand_query = orig_expand
                 queries_used[qkey] = qs
             else:
                 chunks = search.search(q, k=K_EVAL, **kwargs)
                 top = max((c["score"] for c in chunks[:K_MAIN]), default=0.0)
             lat[qkey] = time.perf_counter() - t
-            if _is_gen(cfg) and len(qs) > 1:
+            if _is_gen(cfg) and len(qs) > 1 and not replay:
                 time.sleep(a.sleep)  # Gemini 호출 간격 (지연 측정에는 넣지 않음)
             gate[qkey] = {"top": round(float(top), 4), "insufficient": bool(top < min_score)}
             results[qkey] = []
@@ -399,6 +411,7 @@ def cmd_run(a):
                         "mean": round(float(lv.mean()), 4)},
             "results": results, "lat": {k: round(v, 4) for k, v in lat.items()},
             "gate": gate, "queries_used": queries_used, "texts": texts,
+            "replayed_queries_from": a.replay_queries if _is_gen(cfg) else None,
         })
         _log(f"  저장: {_run_path(set_name, cfg)}  (p50 {np.percentile(lv, 50):.3f}s, p95 {np.percentile(lv, 95):.3f}s)")
 
@@ -662,6 +675,141 @@ def report_stability(a):
     return "\n".join(lines), out
 
 
+# ---------------------------------------------------------------------------
+# gate-diag: 보류 뒤집힘을 검색과 분리해서 진단
+#   그룹마다 기준문(변형 0)의 top-5 청크를 고정하고, 4개 변형 모두에 같은 청크를 준다.
+#   ① 점수 보류  : 고정 청크에 대한 max cos < MIN_SCORE  (검색 차이를 뺀 '질문 임베딩' 효과)
+#   ② Gemini 보류: 같은 청크로 RAG 답변 → INSUFFICIENT 문구 포함 여부 (점수 보류는 건너뛰고 항상 호출)
+#   ③ 노이즈     : 변형 0을 한 번 더 호출해 같은 입력에서 Gemini 판정이 갈리는 비율
+# ---------------------------------------------------------------------------
+def _gate_llm_path(model):
+    return OUT_DIR / f"gate_llm_{model}.jsonl"
+
+
+def cmd_gate_diag(a):
+    import search
+
+    st = _read_json(STABILITY_PATH)
+    actual_cfgs = a.configs.split(",")
+    runs = load_runs("stability", sorted(set(actual_cfgs + [a.fixed_from])))
+    search.load(a.data_dir, use_bm25=False)
+    gen = setup_gemini(a.model)
+    model = gen.MODEL
+    thr = gen.MIN_SCORE
+    no_llm = a.no_llm
+
+    cache_path = _gate_llm_path(model)
+    cache = {}
+    if cache_path.exists():
+        with open(cache_path, encoding="utf-8") as f:
+            for line in f:
+                d = json.loads(line)
+                cache[(d["qh"], d["fh"], d["rep"])] = d["insufficient"]
+
+    groups = []
+    n_calls = 0
+    with open(cache_path, "a", encoding="utf-8") as fout:
+        for g in st["groups"]:
+            nv = 1 + len(g["variants"])
+            keys = [f"s{g['gid']}:{vi}" for vi in range(nv)]
+            texts = [g["base"]] + g["variants"]
+            fixed_ids = [x["id"] for x in runs[a.fixed_from]["results"][keys[0]][:K_MAIN]]
+            V = np.stack([search._index.reconstruct(i) for i in fixed_ids])
+            chunks = [{"text": search._texts[i], "src": search._meta["src"][i]} for i in fixed_ids]
+            fh = sha1("|".join(sha1(c["text"]) for c in chunks))
+            prompt_ctx = gen._format_chunks(chunks)
+            fixed_top, llm, llm_rep = [], [], None
+            for vi, q in enumerate(texts):
+                qv = search._encode(q)[0]
+                fixed_top.append(round(float((V @ qv).max()), 4))
+                if no_llm:
+                    continue
+                for rep in ((0, 1) if vi == 0 else (0,)):
+                    ck = (sha1(q), fh, rep)
+                    if ck not in cache:
+                        text = gen._call(f"[자료]\n{prompt_ctx}\n\n[질문]\n{q}", gen.SYS_RAG)
+                        ins = gen.INSUFFICIENT.rstrip(".") in text
+                        cache[ck] = ins
+                        fout.write(json.dumps({"qh": ck[0], "fh": fh, "rep": rep, "insufficient": ins,
+                                               "gid": g["gid"], "vi": vi, "answer": text},
+                                              ensure_ascii=False) + "\n")
+                        fout.flush()
+                        n_calls += 1
+                        time.sleep(a.sleep)
+                    if rep == 0:
+                        llm.append(cache[ck])
+                    else:
+                        llm_rep = cache[ck]
+            actual = {c: [runs[c]["gate"][k]["top"] for k in keys] for c in actual_cfgs}
+            groups.append({"gid": g["gid"], "texts": texts, "fixed_top": fixed_top, "actual_top": actual,
+                           "llm": llm, "llm_rep": llm_rep})
+        _log(f"Gemini 호출 {n_calls}회 (나머지는 캐시)")
+
+    def flips(vals_per_group):
+        return bootstrap_ci([float(len(set(v)) > 1) for v in vals_per_group])
+
+    lines = [f"## 보류 판정 진단 (그룹 {len(groups)}개 × 변형 {len(groups[0]['texts'])}개, MIN_SCORE {thr}, "
+             f"고정 청크 = {a.fixed_from} 기준문 top-5, 모델 {model})", "",
+             "### ① 점수 보류 — 검색 결과를 고정해도 뒤집히는가", "",
+             "| 점수 출처 | 뒤집힘 그룹 비율 | 보류 비율 | 그룹 내 top 점수 폭 (중앙값) | 0.60±0.02 안 비율 |",
+             "|---|---|---|---|---|"]
+
+    def score_row(name, tops):
+        allv = [t for ts in tops for t in ts]
+        spread = float(np.median([max(ts) - min(ts) for ts in tops]))
+        near = float(np.mean([abs(t - thr) < 0.02 for t in allv]))
+        lines.append(f"| {name} | {_fmt(*flips([[t < thr for t in ts] for ts in tops]))} | "
+                     f"{np.mean([t < thr for t in allv]):.2f} | {spread:.3f} | {near:.2f} |")
+
+    excl = {str(x) for x in a.exclude.split(",") if x}
+    sub = [gr for gr in groups if str(gr["gid"]) not in excl]
+    tag = f" (정보 추가 그룹 {','.join(sorted(excl, key=int))} 제외, n={len(sub)})"
+    for c in actual_cfgs:
+        score_row(f"실제 검색: {c}", [gr["actual_top"][c] for gr in groups])
+        score_row(f"실제 검색: {c}{tag}", [gr["actual_top"][c] for gr in sub])
+    score_row("고정 청크", [gr["fixed_top"] for gr in groups])
+    score_row(f"고정 청크{tag}", [gr["fixed_top"] for gr in sub])
+
+    lines += ["", "고정 청크에서 임계값을 바꾸면 (뒤집힘 / 보류 비율):", "",
+              "| MIN_SCORE | " + " | ".join(f"{t:.2f}" for t in a.sweep) + " |",
+              "|---|" + "---|" * len(a.sweep)]
+    cells = []
+    for t in a.sweep:
+        f = np.mean([len({x < t for x in gr["fixed_top"]}) > 1 for gr in groups])
+        r = np.mean([x < t for gr in groups for x in gr["fixed_top"]])
+        cells.append(f"{f:.2f} / {r:.2f}")
+    lines.append("| 고정 청크 | " + " | ".join(cells) + " |")
+
+    if not no_llm:
+        noise = [float(gr["llm"][0] != gr["llm_rep"]) for gr in groups]
+        both = [[(t < thr) or l for t, l in zip(gr["fixed_top"], gr["llm"])] for gr in groups]
+        lines += ["", "### ② Gemini 보류 — 같은 청크, 다른 표현", "",
+                  "| 판정 | 뒤집힘 그룹 비율 | 보류 비율 |", "|---|---|---|",
+                  f"| Gemini 보류 (점수 무시, 항상 생성) | {_fmt(*flips([gr['llm'] for gr in groups]))} | "
+                  f"{np.mean([l for gr in groups for l in gr['llm']]):.2f} |",
+                  f"| 서비스 판정 (점수 보류 OR Gemini 보류) | {_fmt(*flips(both))} | "
+                  f"{np.mean([x for b in both for x in b]):.2f} |",
+                  f"| Gemini 보류{tag} | {_fmt(*flips([gr['llm'] for gr in sub]))} | "
+                  f"{np.mean([l for gr in sub for l in gr['llm']]):.2f} |",
+                  "", "임계값 표는 진단용: 무관한 질문이 없어 '잘못 답하는 쪽' 비용은 보이지 않는다.",
+                  "", f"③ 노이즈: 같은 입력(변형 0, 같은 청크)을 두 번 호출했을 때 Gemini 보류 판정이 다른 그룹 "
+                  f"{_fmt(*bootstrap_ci(noise))}"]
+
+    lines += ["", "### 뒤집힌 그룹 (고정 청크 기준)", "",
+              "| gid | 변형별 고정 청크 max cos | Gemini 보류 | 기준문 |", "|---|---|---|---|"]
+    for gr in groups:
+        sflip = len({t < thr for t in gr["fixed_top"]}) > 1
+        lflip = len(set(gr["llm"])) > 1 if gr["llm"] else False
+        if sflip or lflip:
+            lines.append(f"| {gr['gid']} | {' / '.join(f'{t:.3f}' for t in gr['fixed_top'])} | "
+                         f"{' / '.join('보류' if l else '답' for l in gr['llm']) or '-'} | {gr['texts'][0][:40]} |")
+    text = "\n".join(lines)
+    print(text)
+    (OUT_DIR / "report_gate_diag.md").write_text(text + "\n", encoding="utf-8")
+    _write_json(OUT_DIR / "report_gate_diag.json", groups)
+    _log(f"저장: {OUT_DIR / 'report_gate_diag.md'}")
+
+
 def _default_model():
     from dotenv import load_dotenv
 
@@ -743,6 +891,8 @@ def main(argv=None):
     s.add_argument("--set", default="quality", help="quality | stability | quality,stability")
     s.add_argument("--configs", default="dense,bm25,hybrid")
     s.add_argument("--sleep", type=float, default=4); s.add_argument("--force", action="store_true")
+    s.add_argument("--replay-queries", default=None,
+                   help="gen_* 구성: 이 구성의 run에 저장된 Gemini 확장 검색어를 재사용 (Gemini 호출 없음)")
 
     s = sub.add_parser("judge"); common(s)
     s.add_argument("--split", choices=["dev", "test", "all"], default="dev")
@@ -758,9 +908,18 @@ def main(argv=None):
     s.add_argument("--split", choices=["dev", "test", "all"], default="dev")
     s.add_argument("--n", type=int, default=40)
 
+    s = sub.add_parser("gate-diag"); common(s, qa=False)
+    s.add_argument("--data-dir", required=True)
+    s.add_argument("--configs", default="dense,gen_retrieve_morph", help="실제 검색 보류 비교용 구성")
+    s.add_argument("--fixed-from", default="gen_retrieve_morph", help="고정 청크를 가져올 구성 (기준문 top-5)")
+    s.add_argument("--sweep", type=float, nargs="+", default=[0.50, 0.55, 0.58, 0.60, 0.62, 0.65])
+    s.add_argument("--no-llm", action="store_true", help="점수 보류만 (Gemini 호출 없음)")
+    s.add_argument("--exclude", default="12,23,31,39", help="변형이 정보를 덧붙인 그룹 (별도 행으로 제외 집계)")
+    s.add_argument("--sleep", type=float, default=2)
+
     a = p.parse_args(argv)
     {"sample": cmd_sample, "stability-gen": cmd_stability_gen, "run": cmd_run, "judge": cmd_judge,
-     "report": cmd_report, "export-csv": cmd_export_csv}[a.cmd](a)
+     "report": cmd_report, "export-csv": cmd_export_csv, "gate-diag": cmd_gate_diag}[a.cmd](a)
 
 
 if __name__ == "__main__":
