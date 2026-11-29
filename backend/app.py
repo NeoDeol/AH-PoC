@@ -50,13 +50,20 @@ logger = logging.getLogger("ah-poc.app")
 # ---------------------------------------------------------------------------
 # 설정
 # ---------------------------------------------------------------------------
-# generate.py의 Gemini 호출에는 timeout이 없어 멈추면 요청이 무한 대기하고,
 # cloudflared 터널은 약 100초 뒤 연결을 끊는다 → 파트별로 응답 대기 시간을 제한한다.
-ANSWER_TIMEOUT = 40     # 답변 생성(검색 + Gemini) 최대 대기(초)
-DEPT_TIMEOUT = 20       # 진료과 추천 최대 대기(초)
+ANSWER_TIMEOUT = 40  # 답변 생성(검색 + Gemini) 최대 대기(초)
+DEPT_TIMEOUT = 20  # 진료과 추천 최대 대기(초)
+# generate.py의 Gemini 호출 1회 제한 시간(기본 30초)을 서버에서는 줄인다.
+# 15초면 첫 호출이 실패해도 재시도(5초 대기 + 15초)까지 ANSWER_TIMEOUT 안에 끝난다.
+# (GEMINI_TIMEOUT_MS 환경변수는 진료과 추천도 쓰므로 건드리지 않고 generate에만 적용)
+GENERATE_TIMEOUT_MS = 15_000
 
-MSG_NOT_LOADED = "검색 모듈이 아직 로드되지 않았습니다. 서버 준비가 끝난 뒤 다시 시도해 주세요."
-MSG_ANSWER_FAILED = "답변을 생성하는 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."
+MSG_NOT_LOADED = (
+    "검색 모듈이 아직 로드되지 않았습니다. 서버 준비가 끝난 뒤 다시 시도해 주세요."
+)
+MSG_ANSWER_FAILED = (
+    "답변을 생성하는 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."
+)
 MSG_ANSWER_TIMEOUT = "답변 생성 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요."
 
 # 두 파트를 동시에 돌리기 위한 공용 풀. 요청마다 `with ThreadPoolExecutor()`를 만들면
@@ -90,14 +97,22 @@ def init(api_key=None, model=None, case_labels_path=None):
     """
     from dotenv import load_dotenv
 
-    load_dotenv(ROOT / ".env")          # 이미 설정된 환경변수는 덮어쓰지 않는다
+    load_dotenv(ROOT / ".env")  # 이미 설정된 환경변수는 덮어쓰지 않는다
     key = api_key or os.environ.get("GEMINI_API_KEY")
     if not key:
-        raise ValueError("GEMINI_API_KEY가 없습니다. init(api_key=...) 또는 환경변수/.env로 설정하세요.")
+        raise ValueError(
+            "GEMINI_API_KEY가 없습니다. init(api_key=...) 또는 환경변수/.env로 설정하세요."
+        )
     os.environ["GEMINI_API_KEY"] = key  # backend.recommend_dept가 읽는다
 
-    generate.setup(api_key=key, search_fn=search.search,
-                   model=model or os.environ.get("GEMINI_MODEL") or None)
+    generate.TIMEOUT_MS = (
+        GENERATE_TIMEOUT_MS  # setup()이 클라이언트를 만들 때 이 값을 쓴다
+    )
+    generate.setup(
+        api_key=key,
+        search_fn=search.search,
+        model=model or os.environ.get("GEMINI_MODEL") or None,
+    )
 
     if case_labels_path:
         n = load_case_labels(case_labels_path)
@@ -132,7 +147,11 @@ def _search_kind():
     if kind:
         return kind
     fn = getattr(generate, "_search_fn", None)
-    return "real" if fn is not None and fn is not getattr(generate, "_fake_search", None) else "fake"
+    return (
+        "real"
+        if fn is not None and fn is not getattr(generate, "_fake_search", None)
+        else "fake"
+    )
 
 
 @app.get("/api/health")
@@ -140,19 +159,26 @@ def health():
     return {
         "search_loaded": search._index is not None,
         "generate_ready": generate._client is not None,
-        "search_kind": _search_kind(),      # "real" 이 아니면 가짜 검색으로 답하는 중
+        "search_kind": _search_kind(),  # "real" 이 아니면 가짜 검색으로 답하는 중
     }
 
 
 def _answer_part(message):
-    result = generate.answer(message)       # mode="rag"
-    sources = attach_evidence(result["sources"])
-    return {"answer": result["answer"], "insufficient": bool(result["insufficient"]),
-            "sources": sources}
+    result = generate.answer(message)  # mode="rag"
+    # 보류일 때 generate는 (관련 없는) 검색 청크를 그대로 담아 보내므로 근거로 내보내지 않는다
+    sources = [] if result["insufficient"] else attach_evidence(result["sources"])
+    return {
+        "answer": result["answer"],
+        "insufficient": bool(result["insufficient"]),
+        "sources": sources,
+    }
 
 
 def _dept_part(message):
-    from .recommend_dept import recommend_dept     # 지연 import: 키 설정 이후에 처음 import
+    from .recommend_dept import (
+        recommend_dept,
+    )  # 지연 import: 키 설정 이후에 처음 import
+
     return recommend_dept(message)
 
 
@@ -200,8 +226,14 @@ def hospitals(req: HospitalsRequest):
         "needs_emergency": req.needs_emergency,
     }
     try:
-        from .recommend_hospital import find_nearby     # 지연 import: 키 설정 이후에 처음 import
+        from .recommend_hospital import (
+            find_nearby,
+        )  # 지연 import: 키 설정 이후에 처음 import
+
         return find_nearby(dept, req.lat, req.lon)
     except Exception:
         logger.exception("병원 검색 실패")
-        raise HTTPException(status_code=502, detail="병원 정보를 가져오지 못했습니다. 잠시 후 다시 시도해 주세요.")
+        raise HTTPException(
+            status_code=502,
+            detail="병원 정보를 가져오지 못했습니다. 잠시 후 다시 시도해 주세요.",
+        )
