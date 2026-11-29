@@ -252,7 +252,17 @@ function App() {
           }),
         });
         if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
+          // 백엔드가 보낸 안내 문구(detail)가 있으면 그것을 보여준다 (422는 detail이 배열이라 제외)
+          let detail = null;
+          try {
+            const body = await response.json();
+            if (typeof body?.detail === 'string') detail = body.detail;
+          } catch {
+            // JSON이 아닌 응답이면 기본 문구 사용
+          }
+          const err = new Error(`HTTP ${response.status}`);
+          err.userMessage = detail;
+          throw err;
         }
         result = await response.json();
       }
@@ -270,7 +280,11 @@ function App() {
       addBotMessage(text);
     } catch (error) {
       console.error('Error:', error);
-      addBotMessage(`병원 정보를 불러오는 중 오류가 발생했습니다 (${error.message}).`);
+      addBotMessage(
+        (error.userMessage ||
+          `병원 정보를 불러오는 중 오류가 발생했습니다 (${error.message}).`) +
+          (dept.needs_emergency ? '\n\n위급하면 **119**에 연락하세요.' : '')
+      );
     } finally {
       setIsTyping(false);
     }
