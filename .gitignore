@@ -7,4 +7,4 @@ eval_*.jsonl
 bm25_index/
 .venv/
 eval/out/
-eval_run.log
+eval_*.log
