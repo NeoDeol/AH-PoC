@@ -25,17 +25,37 @@ export const MOCK_SOURCES = [
   },
 ];
 
-export function formatAnswerWithSources(answer, insufficient, sources) {
+const SNIPPET_CHARS = 200; // 참고 근거 본문 미리보기 글자 수
+
+// 답변에 실제로 인용된 자료([1], [3] 등)만 고른다
+function citedSources(insufficient, sources) {
+  if (insufficient || !Array.isArray(sources)) return [];
+  return sources.filter((s) => s.cited);
+}
+
+// 인용된 근거 중 본문이 잘린 것이 있으면 "자세히 보기" 버튼을 보여준다
+export function hasMoreSourceDetail(insufficient, sources) {
+  return citedSources(insufficient, sources).some(
+    (s) => (s.text || '').replace(/\s+/g, ' ').trim().length > SNIPPET_CHARS
+  );
+}
+
+// full=false: 본문 앞부분만 / full=true: 본문 전체
+export function formatAnswerWithSources(answer, insufficient, sources, full = false) {
   const baseText = answer || '';
-  if (insufficient || !Array.isArray(sources) || sources.length === 0) {
+  const cited = citedSources(insufficient, sources);
+  if (cited.length === 0) {
     return baseText;
   }
 
-  const lines = sources.map((s) => {
+  const lines = cited.map((s) => {
     const label = s.evidence_label
       ? `${s.evidence_type ? `${s.evidence_type} · ` : ''}${s.evidence_label}`
       : s.evidence_type || '근거';
-    const snippet = s.text ? ` — ${s.text}` : '';
+    const text = (s.text || '').replace(/\s+/g, ' ').trim();
+    const shown =
+      full || text.length <= SNIPPET_CHARS ? text : `${text.slice(0, SNIPPET_CHARS)}…`;
+    const snippet = shown ? ` — ${shown}` : '';
     return `- **[${s.num}] ${label}** (${s.src || '출처 미상'})${snippet}`;
   });
 
