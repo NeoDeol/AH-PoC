@@ -6,9 +6,6 @@ import botProfile from './botprofile.png';
 import './App.css';
 import './darkmode.css';
 import {
-  MOCK_SOURCES,
-  MOCK_DEPT,
-  MOCK_HOSPITALS,
   formatAnswerWithSources,
   hasMoreSourceDetail,
   formatDeptRecommendation,
@@ -19,6 +16,12 @@ import {
 const USE_MOCK = import.meta.env.VITE_USE_MOCK === 'true';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
+
+// 목업 모드: RAG 백엔드 대신 Vite 개발 서버의 Gemini 목업 엔드포인트(mockGemini.js)를 호출한다
+const CHAT_URL = USE_MOCK ? '/mock-api/chat' : `${API_BASE_URL}/api/chat`;
+const HOSPITALS_URL = USE_MOCK ? '/mock-api/hospitals' : `${API_BASE_URL}/api/hospitals`;
+const MOCK_NOTICE =
+  '\n\n_(목업 모드: 답변·참고 근거·추천 진료과는 Gemini가 생성한 예시 데이터이며 실제 검색 결과가 아닙니다.)_';
 
 // 위치를 못 받은 이유별 안내 문구
 const LOCATION_ERRORS = {
@@ -106,33 +109,21 @@ function App() {
 
     // 2. 백엔드(RAG API) 연동 또는 목업 응답
     try {
-      let data;
-
-      if (USE_MOCK) {
-        const isInsufficient = trimmed.includes('보류') || trimmed.includes('근거없음');
-        data = {
-          answer: isInsufficient
-            ? '제공된 근거 자료만으로는 질문에 대해 충분히 검증된 답변을 내리기 어렵습니다. 의료진 상담이나 병원 진료를 권장합니다.'
-            : `**"${trimmed}"**에 대한 답변입니다 [1][2].\n\n- AH-PoChat 목업 응답입니다.`,
-          insufficient: isInsufficient,
-          sources: isInsufficient ? [] : MOCK_SOURCES,
-          hospital: { ...MOCK_DEPT, needs_emergency: trimmed.includes('응급') },
-        };
-      } else {
-        // 이 단계에서는 위치를 보내지 않는다 (진료과 추천만)
-        const response = await fetch(`${API_BASE_URL}/api/chat`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message: trimmed }),
-        });
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
-        }
-        data = await response.json();
+      // 이 단계에서는 위치를 보내지 않는다 (진료과 추천만)
+      const response = await fetch(CHAT_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: trimmed }),
+      });
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
       }
+      const data = await response.json();
 
       const insufficient = Boolean(data.insufficient);
-      const deptText = formatDeptRecommendation(data.hospital);
+      // 목업 모드: 답변·근거·진료과 모두 Gemini가 만든 예시라는 안내를 붙인다
+      const deptText =
+        formatDeptRecommendation(data.hospital) + (USE_MOCK ? MOCK_NOTICE : '');
       const botText =
         formatAnswerWithSources(data.answer, insufficient, data.sources) + deptText;
 
@@ -233,48 +224,39 @@ function App() {
         locationRef.current = location;
       }
 
-      let result;
-
-      if (USE_MOCK) {
-        result = {
+      const response = await fetch(HOSPITALS_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
           ...dept,
-          type: dept.needs_emergency ? 'emergency' : 'general',
-          hospitals: MOCK_HOSPITALS,
-        };
-      } else {
-        const response = await fetch(`${API_BASE_URL}/api/hospitals`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            ...dept,
-            lat: locationRef.current.lat,
-            lon: locationRef.current.lon,
-          }),
-        });
-        if (!response.ok) {
-          // 백엔드가 보낸 안내 문구(detail)가 있으면 그것을 보여준다 (422는 detail이 배열이라 제외)
-          let detail = null;
-          try {
-            const body = await response.json();
-            if (typeof body?.detail === 'string') detail = body.detail;
-          } catch {
-            // JSON이 아닌 응답이면 기본 문구 사용
-          }
-          const err = new Error(`HTTP ${response.status}`);
-          err.userMessage = detail;
-          throw err;
+          lat: locationRef.current.lat,
+          lon: locationRef.current.lon,
+        }),
+      });
+      if (!response.ok) {
+        // 백엔드가 보낸 안내 문구(detail)가 있으면 그것을 보여준다 (422는 detail이 배열이라 제외)
+        let detail = null;
+        try {
+          const body = await response.json();
+          if (typeof body?.detail === 'string') detail = body.detail;
+        } catch {
+          // JSON이 아닌 응답이면 기본 문구 사용
         }
-        result = await response.json();
+        const err = new Error(`HTTP ${response.status}`);
+        err.userMessage = detail;
+        throw err;
       }
+      const result = await response.json();
 
       let text = formatHospitals(result);
 
-      // 목업 모드: 병원은 고정 데이터이므로, 위치를 제대로 받았는지만 확인할 수 있게 좌표를 표시
+      // 목업 모드: 병원은 Gemini가 만든 예시 데이터이므로, 받은 위치를 함께 표시
       if (USE_MOCK) {
         const { lat, lon } = locationRef.current;
         text +=
-          `\n\n_(목업 데이터입니다. 받은 위치: ${lat.toFixed(5)}, ${lon.toFixed(5)} — ` +
-          `[지도에서 보기](https://map.kakao.com/link/map/내 위치,${lat},${lon}))_`;
+          `\n\n_(Gemini가 생성한 예시 데이터입니다. 받은 위치: ${lat.toFixed(5)}, ${lon.toFixed(5)} — ` +
+          // 공백이 있으면 마크다운 링크가 깨지므로 이름을 인코딩한다
+          `[지도에서 보기](https://map.kakao.com/link/map/${encodeURIComponent('내 위치')},${lat},${lon}))_`;
       }
 
       addBotMessage(text);
