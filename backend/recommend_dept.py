@@ -1,5 +1,6 @@
 
 import os
+import re
 import json
 
 from pathlib import Path
@@ -40,6 +41,29 @@ def _is_retryable(e):
     """서버 오류(5xx)와 응답 시간 초과만 재시도한다."""
     # timeout 예외 클래스는 google-genai 버전에 따라 패키지가 달라서 이름으로 판별
     return isinstance(e, ServerError) or "Timeout" in type(e).__name__
+
+
+EMERGENCY_DEPT = "응급의학과"
+EMERGENCY_NOTICE = "응급 상황이 의심되므로 즉시 가까운 응급실을 방문하거나 119에 연락하세요."
+
+# LLM이 응급을 놓쳐도 잡아내기 위한 명백한 응급 표현 (오탐이 적은 표현만 둔다)
+EMERGENCY_PATTERNS = [
+    r"피가\s*(많이|엄청|계속|철철|안\s*멈|멈추지\s*않|안\s*그치)",
+    r"출혈이\s*(심|많|멈추지\s*않|안\s*멈)",
+    r"지혈이\s*(안|되지\s*않)",
+    r"(피를|피가)\s*토",
+    r"토혈|객혈",
+    r"의식(을|이)\s*(잃|없)",
+    r"기절|실신",
+    r"숨(을|이)\s*(못\s*쉬|안\s*쉬어|막혀)",
+    r"경련|발작",
+    r"(깊게|깊이)\s*(베|찔|찢)",
+    r"칼에\s*찔",
+]
+
+
+def _has_emergency_keyword(text):
+    return any(re.search(p, text) for p in EMERGENCY_PATTERNS)
 
 
 # 공식 진료과 목록
@@ -118,6 +142,16 @@ def recommend_dept(question):
     - 증상이 불명확하더라도 전반적인 건강 상태 확인이나 초기 상담이 필요한 상황이라면 가정의학과를 선택할 수 있습니다.
     - 갑작스러운 심한 흉통, 심한 호흡곤란, 의식 소실 등 중대한 응급 증상이 의심되면 `needs_emergency`를 `true`로 설정하고 즉각적인 응급의료 이용을 안내하세요.
 
+    [응급 판단 규칙]
+    - 다음 중 하나라도 의심되면 `needs_emergency`를 `true`로 설정하세요.
+      · 많은 출혈, 지혈되지 않는 출혈, 깊게 베이거나 찔린 상처
+      · 갑작스러운 심한 흉통, 심한 호흡곤란, 의식 저하·소실, 경련
+      · 한쪽 마비, 말이 어눌해짐, 얼굴 비대칭 등 뇌졸중 의심 증상
+      · 머리 외상 후 구토·의식 변화, 뼈가 변형된 골절, 넓거나 깊은 화상
+      · 전신 두드러기와 호흡곤란을 동반한 알레르기 반응, 약물·독극물 중독
+      · 피를 토하거나 검은 변·많은 혈변
+    - `needs_emergency`가 `true`이면 진료과는 반드시 '응급의학과'를 선택하고, 추천 이유에 즉시 응급실 방문 또는 119 연락을 안내하세요.
+
     [판단 보류 우선 규칙]
     - 사용자가 통증이나 불편함을 호소하더라도 증상 부위와 구체적인 증상 유형을 전혀 파악할 수 없다면 반드시 '판단 보류'를 선택하세요.
     - '몸이 아프다', '몸이 이상하다', '어디가 불편한지 모르겠다'처럼 구체적인 증상 정보가 없는 경우에는 가정의학과를 선택하지 마세요.
@@ -153,8 +187,18 @@ def recommend_dept(question):
     
     result = json.loads(response.text)
 
-
     department = result["department"]
+    reason = result["reason"]
+    needs_emergency = bool(result["needs_emergency"])
+
+    # LLM 판단은 호출마다 달라질 수 있으므로, 명백한 응급 표현은 규칙으로 한 번 더 잡는다
+    if not needs_emergency and _has_emergency_keyword(question):
+        needs_emergency = True
+        reason = EMERGENCY_NOTICE + " " + reason
+
+    # 응급이면 진료과와 무관하게 응급의학과(응급실)로 안내한다
+    if needs_emergency:
+        department = EMERGENCY_DEPT
 
     # 진료과 이름을 공식 API 코드로 변환
     dept_code = DEPT_CODES.get(department)
@@ -162,8 +206,8 @@ def recommend_dept(question):
     return {
         "department": department,
         "dept_code": dept_code,
-        "reason": result["reason"],
-        "needs_emergency": result["needs_emergency"]
+        "reason": reason,
+        "needs_emergency": needs_emergency
     }
 
 
