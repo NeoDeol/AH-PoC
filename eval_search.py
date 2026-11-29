@@ -1,0 +1,743 @@
+"""
+AH-PoC  검색 평가 하네스
+
+두 가지 평가셋
+    quality   : 검증 QA(scps/validation_qa)에서 고정 시드로 뽑은 300문항 (dev 100 / test 200)
+                관련성은 Gemini가 판정(0/1/2). 정답 문장 토큰 재현율·임베딩 코사인은 쓰지 않는다(순환 평가 방지).
+    stability : 구어체 증상 질의 40개 × 변형(어순 교체·어미 변경·유의어) → 변형끼리 결과가 얼마나 같은지
+
+하위 명령 (AH-PoC 폴더에서 실행)
+    python eval_search.py sample     --qa-dir ../scps/validation_qa             # eval/questions.json (키만 저장)
+    python eval_search.py stability-gen                                         # eval/stability_set.json (Gemini 1~2회)
+    python eval_search.py run        --data-dir ../scps --bm25-cache ../scps/bm25_index_v1 \
+                                     --qa-dir ../scps/validation_qa --set quality --configs dense,bm25,hybrid
+    python eval_search.py run        ... --set stability --configs dense,bm25,hybrid,gen_retrieve
+    python eval_search.py judge      --qa-dir ../scps/validation_qa --split dev   # 풀의 새 청크만 판정
+    python eval_search.py report     --qa-dir ../scps/validation_qa --split dev --ref hybrid
+    python eval_search.py report     --set stability
+    python eval_search.py export-csv --qa-dir ../scps/validation_qa --split dev --n 40
+
+규칙
+    - 튜닝은 dev에서만, 최종 보고는 test로만.
+    - 판정 캐시 키 = (sha1(질문), sha1(청크 텍스트)). c_id/id는 청크 방식이 바뀌면 달라지므로 쓰지 않는다.
+      판정 모델·프롬프트 버전이 바뀌면 캐시 파일이 따로 생긴다.
+    - 풀 = 판정할 split에 대해 저장된 모든 구성(run 파일)의 상위 10개 합집합. 새 구성은 run 후 judge만 다시 돌리면 된다.
+    - Recall@10 은 '풀 기준'(풀에 있는 관련 청크 중 상위 10에 든 비율)이라 풀을 이루는 구성 집합에 따라 달라진다.
+    - QA 원문은 저장소에 올리지 않는다(questions.json에는 키만). 결과물은 eval/out/ (git 제외).
+"""
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import platform
+import random
+import re
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent
+EVAL_DIR = ROOT / "eval"
+OUT_DIR = EVAL_DIR / "out"
+QUESTIONS_PATH = EVAL_DIR / "questions.json"
+STABILITY_PATH = EVAL_DIR / "stability_set.json"
+
+SEED = 42
+K_EVAL = 10           # 구성마다 저장하는 상위 결과 수 (풀 깊이)
+K_MAIN = 5            # nDCG@5, P@5
+QUERY_MAX_CHARS = 500  # generate.answer_mcq / compare.py 와 같은 질의 길이
+JUDGE_PROMPT_VER = "j1"
+JUDGE_TEXT_CHARS = 1500  # 청크 최대 길이 1,494자 → 사실상 전문
+BOOTSTRAP = 2000
+
+if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+
+def _log(msg):
+    print(f"[eval] {msg}", flush=True)
+
+
+def sha1(s):
+    return hashlib.sha1(s.encode("utf-8")).hexdigest()
+
+
+def _read_json(path, default=None):
+    if not Path(path).exists():
+        return default
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _write_json(path, obj):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(str(path) + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def peak_rss_mb():
+    """프로세스 피크 메모리(MB). Windows: peak working set, Linux/Colab: ru_maxrss"""
+    try:
+        import psutil
+
+        mi = psutil.Process().memory_info()
+        peak = getattr(mi, "peak_wset", None)
+        if peak:
+            return round(peak / 2**20)
+    except Exception:
+        pass
+    try:
+        import resource
+
+        return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
+    except Exception:
+        return None
+
+
+def env_info():
+    info = {"platform": platform.platform(), "python": platform.python_version()}
+    try:
+        import torch
+
+        info["cuda"] = torch.cuda.is_available()
+        if info["cuda"]:
+            info["gpu"] = torch.cuda.get_device_name(0)
+    except Exception:
+        info["cuda"] = None
+    try:
+        import psutil
+
+        info["ram_gb"] = round(psutil.virtual_memory().total / 1e9, 1)
+    except Exception:
+        pass
+    return info
+
+
+# ---------------------------------------------------------------------------
+# 검증 QA 로드 (파일명이 깨져 있어도 동작하도록 파일명은 쓰지 않는다)
+# ---------------------------------------------------------------------------
+def load_qa(qa_dir):
+    """→ {"esstl:1103": {"qa_id", "ds", "q_type", "domain", "question", "answer"}}"""
+    qa = {}
+    for root, _, files in os.walk(qa_dir):
+        parts = Path(root).as_posix().lower()
+        ds = "esstl" if "esstl" in parts else ("prof" if "prof" in parts else None)
+        if ds is None:
+            continue
+        for fn in files:
+            if not fn.lower().endswith(".json"):
+                continue
+            with open(os.path.join(root, fn), encoding="utf-8-sig") as f:
+                d = json.load(f)
+            key = f"{ds}:{d['qa_id']}"
+            if key in qa:
+                raise ValueError(f"중복 QA 키: {key}")
+            qa[key] = {
+                "qa_id": d["qa_id"],
+                "ds": ds,
+                "q_type": int(d["q_type"]),
+                "domain": d.get("domain"),
+                "question": d["question"],
+                "answer": str(d["answer"]),
+            }
+    if not qa:
+        raise FileNotFoundError(f"QA 파일을 찾지 못함: {qa_dir}")
+    return qa
+
+
+def query_of(rec):
+    """검색 질의: 객관식은 보기를 뗀 지문(generate._stem), 길이는 500자로 제한"""
+    import generate
+
+    q = rec["question"]
+    if rec["q_type"] == 1:
+        q = generate._stem(q)
+    return q.strip()[:QUERY_MAX_CHARS]
+
+
+def load_split(split, qa_dir):
+    """→ [(qkey, query, rec)]"""
+    qs = _read_json(QUESTIONS_PATH)
+    if qs is None:
+        raise FileNotFoundError("eval/questions.json 이 없음 → 먼저 `sample` 실행")
+    keys = qs["dev"] + qs["test"] if split == "all" else qs[split]
+    qa = load_qa(qa_dir)
+    return [(k, query_of(qa[k]), qa[k]) for k in keys]
+
+
+def load_stability():
+    st = _read_json(STABILITY_PATH)
+    if st is None:
+        raise FileNotFoundError("eval/stability_set.json 이 없음 → 먼저 `stability-gen` 실행")
+    items = []
+    for g in st["groups"]:
+        for vi, text in enumerate([g["base"]] + g["variants"]):
+            items.append((f"s{g['gid']}:{vi}", text, None))
+    return items
+
+
+# ---------------------------------------------------------------------------
+# sample: 고정 시드 300문항 (q_type 1/2/3 × ds 층화) → dev 100 / test 200
+# ---------------------------------------------------------------------------
+def cmd_sample(a):
+    qa = load_qa(a.qa_dir)
+    rng = random.Random(a.seed)
+    strata = [(qt, ds) for qt in (1, 2, 3) for ds in ("esstl", "prof")]
+    per = a.n // len(strata)
+    dev_total = a.n_dev
+    dev, test, detail = [], [], {}
+    for si, (qt, ds) in enumerate(strata):
+        pool = sorted((k for k, r in qa.items() if r["q_type"] == qt and r["ds"] == ds),
+                      key=lambda k: int(k.split(":")[1]))
+        pick = rng.sample(pool, per)
+        # dev를 층마다 고르게: 남은 dev 수를 남은 층 수로 나눠 올림
+        n_dev = -(-dev_total // (len(strata) - si))
+        dev_total -= n_dev
+        dev += pick[:n_dev]
+        test += pick[n_dev:]
+        detail[f"q{qt}_{ds}"] = {"pool": len(pool), "dev": n_dev, "test": per - n_dev}
+    _write_json(QUESTIONS_PATH, {
+        "seed": a.seed, "created": datetime.now().isoformat(timespec="seconds"),
+        "note": "키만 저장 (QA 원문은 qa-dir에서 읽음). 튜닝은 dev, 최종 보고는 test",
+        "strata": detail, "dev": dev, "test": test,
+    })
+    _log(f"dev {len(dev)} / test {len(test)} → {QUESTIONS_PATH}")
+    for k, v in detail.items():
+        _log(f"  {k}: {v}")
+
+
+# ---------------------------------------------------------------------------
+# Gemini (generate.py 의 호출 방식·키 설정 재사용)
+# ---------------------------------------------------------------------------
+def setup_gemini(model=None, search_fn=None):
+    from dotenv import load_dotenv
+
+    import generate
+
+    load_dotenv(ROOT / ".env")
+    key = os.environ.get("GEMINI_API_KEY")
+    if not key:
+        raise ValueError("GEMINI_API_KEY 가 없음 (환경변수 또는 AH-PoC/.env)")
+    generate.setup(api_key=key, search_fn=search_fn,
+                   model=model or os.environ.get("GEMINI_MODEL") or None)
+    return generate
+
+
+def _parse_json(raw):
+    return json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+
+
+SYS_STAB = """의학 정보 챗봇의 검색 안정성 시험용 질의를 만듭니다.
+일반인이 챗봇에 실제로 입력할 법한 구어체 한국어 건강 질문(주로 증상 호소, 일부는 질병·약·검사 질문)을 만들고,
+각 질문마다 뜻이 완전히 같은 변형 3개를 만듭니다.
+- 변형 1: 어순만 바꿈 (예: "열이 나고 기침이 난다" → "기침이 나고 열이 난다")
+- 변형 2: 조사·어미·높임만 바꿈 (예: "열이 나고 기침이 난다" → "열 나고 기침 나요")
+- 변형 3: 같은 뜻의 다른 구어 표현 (예: "열이 나고 기침이 난다" → "몸에 열이 있고 기침을 해요")
+규칙: 정보를 더하거나 빼지 않습니다. 병명을 추측해 넣지 않습니다. 의학 전문용어로 바꾸지 않습니다.
+여러 진료과(내과, 소아과, 산부인과, 응급, 피부, 이비인후, 정신건강, 비뇨 등)를 고르게 다룹니다.
+JSON으로만 답합니다: {"groups": [{"base": "...", "variants": ["...", "...", "..."]}]}"""
+
+
+MANUAL_STAB = [
+    ("열이 나고 기침이 난다", ["기침이 나오고 열이 난다", "열 나고 기침 나요", "몸에 열이 있고 기침을 해요"]),
+    ("머리가 아프고 어지러워요", ["어지럽고 머리가 아파요", "머리 아프고 어지러워", "머리가 지끈거리고 핑 돌아요"]),
+    ("배가 아프고 설사를 해요", ["설사를 하고 배가 아파요", "배 아프고 설사해요", "배가 아프면서 묽은 변을 봐요"]),
+]
+
+
+def cmd_stability_gen(a):
+    if STABILITY_PATH.exists() and not a.force:
+        _log(f"이미 있음: {STABILITY_PATH} (다시 만들려면 --force)")
+        return
+    gen = setup_gemini(a.model)
+    # 사용자가 실제로 겪은 사례 + 진단에 쓴 쌍은 손으로 고정
+    groups = [{"gid": i, "base": b, "variants": v, "manual": True} for i, (b, v) in enumerate(MANUAL_STAB)]
+    seen = {g["base"] for g in groups}
+    per_call = 20
+    for _ in range(8):
+        if len(groups) >= a.n:
+            break
+        need = min(per_call, a.n - len(groups))
+        avoid = "\n".join(f"- {g['base']}" for g in groups)
+        prompt = f"질문 {need}개를 만드세요." + (f"\n이미 만든 질문과 겹치지 않게:\n{avoid}" if avoid else "")
+        d = _parse_json(gen._call(prompt, SYS_STAB, retries=4, json_mode=True))
+        for g in d.get("groups", []):
+            base = str(g.get("base", "")).strip()
+            vs = [str(v).strip() for v in g.get("variants", []) if str(v).strip()]
+            if base and len(vs) == 3 and base not in seen:
+                seen.add(base)
+                groups.append({"gid": len(groups), "base": base, "variants": vs})
+        _log(f"  응답 {len(d.get('groups', []))}개 → 누적 {len(groups)}개")
+        time.sleep(a.sleep)
+    _write_json(STABILITY_PATH, {
+        "created": datetime.now().isoformat(timespec="seconds"), "model": gen.MODEL,
+        "note": "Gemini 생성 후 고정. 사람이 검토해 뜻이 바뀐 변형은 고치거나 지울 것",
+        "groups": groups[: a.n],
+    })
+    _log(f"{len(groups[:a.n])}그룹 → {STABILITY_PATH}")
+
+
+# ---------------------------------------------------------------------------
+# run: 구성별 상위 K_EVAL개 결과 + 지연 저장
+# ---------------------------------------------------------------------------
+# 구성 = search.search() 에 넘길 인자. 새 구성은 여기에 추가한다.
+CONFIGS = {
+    "dense": {"mode": "dense"},
+    "bm25": {"mode": "bm25"},
+    "hybrid": {"mode": "hybrid"},
+}
+# 특수 구성: 현재 서비스 경로 그대로 (generate._retrieve: 원 질문 검색 → 0.60 넘으면 Gemini 확장 검색 병합)
+SPECIAL = {"gen_retrieve"}
+
+
+def _run_path(set_name, cfg):
+    return OUT_DIR / "runs" / set_name / f"{cfg}.json"
+
+
+def cmd_run(a):
+    import search
+
+    configs = a.configs.split(",")
+    for c in configs:
+        if c not in CONFIGS and c not in SPECIAL:
+            raise ValueError(f"알 수 없는 구성: {c} (가능: {list(CONFIGS) + sorted(SPECIAL)})")
+    sets = a.set.split(",")
+    jobs = []  # (set, cfg)
+    for s in sets:
+        for c in configs:
+            if c == "gen_retrieve" and s == "quality":
+                continue  # 서비스 경로는 Gemini 호출이 들어가므로 안정성셋에서만
+            if a.force or not _run_path(s, c).exists():
+                jobs.append((s, c))
+    if not jobs:
+        _log("모든 구성의 결과가 이미 있음 (--force로 다시 실행)")
+        return
+    todo = sorted({c for _, c in jobs})
+    need_bm25 = any(CONFIGS.get(c, {}).get("mode", "hybrid") in ("bm25", "hybrid") for c in todo)
+    t0 = time.time()
+    search.load(a.data_dir, bm25_cache=a.bm25_cache, use_bm25=need_bm25)
+    load_sec = time.time() - t0
+    rss_after_load = peak_rss_mb()
+
+    gen = None
+    if "gen_retrieve" in todo:
+        gen = setup_gemini(a.model, search_fn=search.search)
+
+    import generate
+
+    min_score = generate.MIN_SCORE
+    set_items = {s: (load_split("all", a.qa_dir) if s == "quality" else load_stability()) for s in sets}
+    for set_name, cfg in jobs:
+        items = set_items[set_name]
+        _log(f"[{set_name}] {cfg}: {len(items)}개 질의")
+        search.search(items[0][1], k=K_EVAL, **CONFIGS.get(cfg, {}))  # 워밍업
+        results, lat, gate, texts, queries_used = {}, {}, {}, {}, {}
+        for n, (qkey, q, _) in enumerate(items, 1):
+            t = time.perf_counter()
+            if cfg == "gen_retrieve":
+                chunks, top, qs = gen._retrieve(q, k=K_MAIN)
+                queries_used[qkey] = qs
+                time.sleep(a.sleep if len(qs) > 1 else 0)  # Gemini 호출 간격
+            else:
+                chunks = search.search(q, k=K_EVAL, **CONFIGS[cfg])
+                top = max((c["score"] for c in chunks[:K_MAIN]), default=0.0)
+            lat[qkey] = time.perf_counter() - t
+            gate[qkey] = {"top": round(float(top), 4), "insufficient": bool(top < min_score)}
+            results[qkey] = []
+            for c in chunks:
+                h = sha1(c["text"])
+                results[qkey].append({"id": int(c["id"]), "c_id": c["c_id"], "h": h,
+                                      "score": c["score"], "rrf": c.get("rrf")})
+                if set_name == "quality":
+                    texts[h] = c["text"]
+            if n % 50 == 0:
+                _log(f"  {n}/{len(items)}")
+        lv = np.array(list(lat.values()))
+        _write_json(_run_path(set_name, cfg), {
+            "config": cfg, "kwargs": CONFIGS.get(cfg, {}), "set": set_name,
+            "created": datetime.now().isoformat(timespec="seconds"),
+            "data_dir": str(a.data_dir), "env": env_info(),
+            "load_sec": round(load_sec, 1), "rss_after_load_mb": rss_after_load,
+            "peak_rss_mb": peak_rss_mb(), "min_score": min_score,
+            "latency": {"p50": round(float(np.percentile(lv, 50)), 4),
+                        "p95": round(float(np.percentile(lv, 95)), 4),
+                        "mean": round(float(lv.mean()), 4)},
+            "results": results, "lat": {k: round(v, 4) for k, v in lat.items()},
+            "gate": gate, "queries_used": queries_used, "texts": texts,
+        })
+        _log(f"  저장: {_run_path(set_name, cfg)}  (p50 {np.percentile(lv, 50):.3f}s, p95 {np.percentile(lv, 95):.3f}s)")
+
+
+def load_runs(set_name, configs=None):
+    d = OUT_DIR / "runs" / set_name
+    runs = {}
+    for p in sorted(d.glob("*.json")) if d.exists() else []:
+        r = _read_json(p)
+        if configs is None or r["config"] in configs:
+            runs[r["config"]] = r
+    if configs:
+        missing = [c for c in configs if c not in runs]
+        if missing:
+            raise FileNotFoundError(f"run 결과 없음: {missing} → 먼저 `run`")
+    return runs
+
+
+# ---------------------------------------------------------------------------
+# judge: 질문 1개당 1회 호출로 풀의 새 청크를 0/1/2 판정
+# ---------------------------------------------------------------------------
+SYS_JUDGE = """당신은 의학 문헌 검색 결과의 관련성을 판정하는 평가자입니다.
+[질문]에 답하는 데 각 [문서]가 얼마나 쓸모 있는지 0, 1, 2로 판정합니다.
+- 2: 질문에 답하는 데 필요한 핵심 내용(정답의 근거)을 문서가 직접 담고 있음
+- 1: 같은 주제이고 부분적·간접적으로 도움이 되지만, 이 문서만으로는 답의 근거가 되지 못함
+- 0: 무관하거나, 주제만 스치듯 언급되어 답에 쓸모가 없음
+[참고 정답]은 판정을 돕기 위한 것입니다. 단어가 겹치는지가 아니라, 문서 내용이 그 답을 뒷받침하는지로 판단합니다.
+문서의 언어(한국어/영어)는 판정에 영향을 주지 않습니다.
+모든 문서 번호에 대해 JSON으로만 답합니다: {"grades": [{"n": 1, "g": 0}, ...]}"""
+
+
+def _judge_cache_path(model):
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", model)
+    return OUT_DIR / f"judge_{safe}_{JUDGE_PROMPT_VER}.jsonl"
+
+
+def load_judgments(model):
+    """→ {(qh, h): grade}"""
+    p = _judge_cache_path(model)
+    out = {}
+    if p.exists():
+        with open(p, encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    d = json.loads(line)
+                    out[(d["qh"], d["h"])] = int(d["g"])
+    return out
+
+
+def _judge_one(gen, rec, docs):
+    """docs: [(h, text)] → {h: grade} (빠진 번호는 결과에 없음)"""
+    body = "\n\n".join(f"[{n}]\n{t[:JUDGE_TEXT_CHARS]}" for n, (_, t) in enumerate(docs, 1))
+    prompt = f"[질문]\n{rec['question']}\n\n[참고 정답]\n{rec['answer']}\n\n[문서]\n{body}"
+    d = _parse_json(gen._call(prompt, SYS_JUDGE, retries=5, json_mode=True))
+    out = {}
+    for item in d.get("grades", []):
+        try:
+            n, g = int(item["n"]), int(item["g"])
+        except Exception:
+            continue
+        if 1 <= n <= len(docs) and g in (0, 1, 2):
+            out[docs[n - 1][0]] = g
+    return out
+
+
+def cmd_judge(a):
+    gen = setup_gemini(a.model)
+    model = gen.MODEL
+    items = load_split(a.split, a.qa_dir)
+    runs = load_runs("quality", a.configs.split(",") if a.configs else None)
+    texts = {}
+    for r in runs.values():
+        texts.update(r["texts"])
+    cache = load_judgments(model)
+    cpath = _judge_cache_path(model)
+    cpath.parent.mkdir(parents=True, exist_ok=True)
+    calls = 0
+    for n, (qkey, _, rec) in enumerate(items, 1):
+        qh = sha1(rec["question"])
+        pool = []
+        for r in runs.values():
+            for c in r["results"].get(qkey, [])[:K_EVAL]:
+                if c["h"] not in pool:
+                    pool.append(c["h"])
+        missing = [h for h in pool if (qh, h) not in cache]
+        if not missing:
+            continue
+        random.Random(f"{SEED}:{qkey}").shuffle(missing)  # 순서 편향·구성 정보 제거
+        for attempt in range(2):
+            docs = [(h, texts[h]) for h in missing]
+            got = _judge_one(gen, rec, docs)
+            calls += 1
+            with open(cpath, "a", encoding="utf-8") as f:
+                for h, g in got.items():
+                    cache[(qh, h)] = g
+                    f.write(json.dumps({"qh": qh, "h": h, "g": g, "qkey": qkey}) + "\n")
+            missing = [h for h in missing if h not in got]
+            time.sleep(a.sleep)
+            if not missing:
+                break
+        if missing:
+            _log(f"  {qkey}: {len(missing)}개 판정 누락 (다음 실행 때 다시 시도)")
+        if n % 10 == 0:
+            _log(f"  {n}/{len(items)} (호출 {calls}회)")
+    _log(f"완료: 호출 {calls}회, 캐시 {len(cache)}건 → {cpath}")
+
+
+# ---------------------------------------------------------------------------
+# 지표
+# ---------------------------------------------------------------------------
+def _dcg(gains):
+    return sum((2 ** g - 1) / np.log2(i + 2) for i, g in enumerate(gains))
+
+
+def quality_metrics(ranked, pool_grades, rel_min=1):
+    """ranked: 상위 결과의 등급 리스트(판정 없으면 0), pool_grades: 풀 전체 등급"""
+    ideal = sorted(pool_grades, reverse=True)[:K_MAIN]
+    idcg = _dcg(ideal)
+    top5 = ranked[:K_MAIN]
+    n_rel_pool = sum(g >= rel_min for g in pool_grades)
+    rr = next((1.0 / (i + 1) for i, g in enumerate(ranked) if g >= rel_min), 0.0)
+    return {
+        "ndcg5": _dcg(top5) / idcg if idcg > 0 else 0.0,
+        "p5": sum(g >= rel_min for g in top5) / K_MAIN,
+        "p5_strict": sum(g >= 2 for g in top5) / K_MAIN,
+        "mrr": rr,
+        "recall10": (sum(g >= rel_min for g in ranked[:K_EVAL]) / n_rel_pool) if n_rel_pool else None,
+    }
+
+
+def bootstrap_ci(values, n=BOOTSTRAP, seed=SEED):
+    v = np.array([x for x in values if x is not None], dtype=float)
+    if len(v) == 0:
+        return (None, None, None)
+    rng = np.random.default_rng(seed)
+    means = v[rng.integers(0, len(v), size=(n, len(v)))].mean(axis=1)
+    return (float(v.mean()), float(np.percentile(means, 2.5)), float(np.percentile(means, 97.5)))
+
+
+def paired_ci(a_vals, b_vals, n=BOOTSTRAP, seed=SEED):
+    pairs = [(x, y) for x, y in zip(a_vals, b_vals) if x is not None and y is not None]
+    return bootstrap_ci([x - y for x, y in pairs], n, seed)
+
+
+def _fmt(m, lo, hi, digits=3):
+    if m is None:
+        return "-"
+    return f"{m:.{digits}f} [{lo:.{digits}f}, {hi:.{digits}f}]"
+
+
+def report_quality(a):
+    import generate  # noqa: F401  (query_of)
+
+    items = load_split(a.split, a.qa_dir)
+    configs = a.configs.split(",") if a.configs else None
+    runs = load_runs("quality", configs)
+    model = a.model or _default_model()
+    cache = load_judgments(model)
+    names = list(runs)
+    per = {c: {m: [] for m in ("ndcg5", "p5", "p5_strict", "mrr", "recall10")} for c in names}
+    qtypes, unjudged, no_rel = [], {c: 0 for c in names}, 0
+    for qkey, _, rec in items:
+        qh = sha1(rec["question"])
+        pool = {}
+        for r in runs.values():
+            for c in r["results"].get(qkey, [])[:K_EVAL]:
+                pool[c["h"]] = cache.get((qh, c["h"]))
+        pool_grades = [g for g in pool.values() if g is not None]
+        no_rel += not any(g >= 1 for g in pool_grades)
+        qtypes.append(rec["q_type"])
+        for c in names:
+            ranked = []
+            for x in runs[c]["results"].get(qkey, [])[:K_EVAL]:
+                g = cache.get((qh, x["h"]))
+                if g is None:
+                    unjudged[c] += 1
+                    g = 0
+                ranked.append(g)
+            for m, v in quality_metrics(ranked, pool_grades).items():
+                per[c][m].append(v)
+
+    lines = [f"## 품질 ({a.split}, n={len(items)}, 판정 모델 {model}, 프롬프트 {JUDGE_PROMPT_VER})", ""]
+    lines.append(f"풀에 관련 청크(≥1)가 하나도 없는 질문: {no_rel}개 (nDCG=0으로 계산, Recall에서는 제외)")
+    if any(unjudged.values()):
+        lines.append(f"⚠ 판정 안 된 결과(0으로 처리): {unjudged} → `judge` 다시 실행")
+    lines += ["", "| 구성 | nDCG@5 | P@5 (≥1) | P@5 (=2) | MRR | Recall@10 (풀 기준) | p50 s | p95 s | 피크 RAM MB |",
+              "|---|---|---|---|---|---|---|---|---|"]
+    for c in names:
+        cells = [_fmt(*bootstrap_ci(per[c][m])) for m in ("ndcg5", "p5", "p5_strict", "mrr", "recall10")]
+        lat = runs[c]["latency"]
+        lines.append(f"| {c} | " + " | ".join(cells) +
+                     f" | {lat['p50']:.3f} | {lat['p95']:.3f} | {runs[c].get('peak_rss_mb')} |")
+    ref = a.ref if a.ref in names else names[0]
+    lines += ["", f"### 쌍체 차이 (구성 − {ref}), 부트스트랩 95% CI", "",
+              "| 구성 | ΔnDCG@5 | ΔP@5 | ΔMRR |", "|---|---|---|---|"]
+    for c in names:
+        if c == ref:
+            continue
+        cells = [_fmt(*paired_ci(per[c][m], per[ref][m])) for m in ("ndcg5", "p5", "mrr")]
+        lines.append(f"| {c} | " + " | ".join(cells) + " |")
+    lines += ["", "### q_type별 nDCG@5 (1 객관식 지문 / 2 단답 / 3 서술)", "",
+              "| 구성 | " + " | ".join(f"q{t} (n={qtypes.count(t)})" for t in (1, 2, 3)) + " |",
+              "|---|---|---|---|"]
+    for c in names:
+        cells = []
+        for t in (1, 2, 3):
+            vals = [v for v, qt in zip(per[c]["ndcg5"], qtypes) if qt == t]
+            cells.append(_fmt(*bootstrap_ci(vals)))
+        lines.append(f"| {c} | " + " | ".join(cells) + " |")
+    env = runs[names[0]]["env"]
+    lines += ["", f"측정 환경: {env}  — 지연·RAM은 이 환경 기준 (Colab T4 수치는 별도 측정)"]
+    return "\n".join(lines), {"per_query": per, "configs": names}
+
+
+def _rbo(a, b, p=0.9, depth=K_EVAL):
+    """잘린 Rank-Biased Overlap, 동일 목록 = 1이 되도록 정규화"""
+    s, seen_a, seen_b, norm = 0.0, set(), set(), 0.0
+    for d in range(1, depth + 1):
+        if d <= len(a):
+            seen_a.add(a[d - 1])
+        if d <= len(b):
+            seen_b.add(b[d - 1])
+        w = p ** (d - 1)
+        s += w * len(seen_a & seen_b) / d
+        norm += w
+    return s / norm
+
+
+def report_stability(a):
+    st = _read_json(STABILITY_PATH)
+    configs = a.configs.split(",") if a.configs else None
+    runs = load_runs("stability", configs)
+    lines = [f"## 안정성 (그룹 {len(st['groups'])}개 × 변형 {1 + len(st['groups'][0]['variants'])}개)", "",
+             "| 구성 | Jaccard@5 | RBO@10 | 1위 일치 | top-5 집합 동일 | 보류 판정 뒤집힘 | 보류 비율 |",
+             "|---|---|---|---|---|---|---|"]
+    out = {}
+    for c, r in runs.items():
+        jac, rbo, top1, same, flips, insuff = [], [], [], [], [], []
+        for g in st["groups"]:
+            keys = [f"s{g['gid']}:{vi}" for vi in range(1 + len(g["variants"]))]
+            ids = [[x["h"] for x in r["results"][k]] for k in keys]
+            gates = [r["gate"][k]["insufficient"] for k in keys]
+            insuff += gates
+            flips.append(float(len(set(gates)) > 1))
+            for i in range(len(keys)):
+                for j in range(i + 1, len(keys)):
+                    A, B = set(ids[i][:K_MAIN]), set(ids[j][:K_MAIN])
+                    jac.append(len(A & B) / len(A | B) if A | B else 1.0)
+                    rbo.append(_rbo(ids[i], ids[j]))
+                    top1.append(float(bool(ids[i]) and bool(ids[j]) and ids[i][0] == ids[j][0]))
+                    same.append(float(A == B))
+        row = {"jaccard5": bootstrap_ci(jac), "rbo10": bootstrap_ci(rbo), "top1": bootstrap_ci(top1),
+               "same5": bootstrap_ci(same), "flip": bootstrap_ci(flips), "insufficient": float(np.mean(insuff))}
+        out[c] = row
+        lines.append(f"| {c} | " + " | ".join(_fmt(*row[m]) for m in ("jaccard5", "rbo10", "top1", "same5", "flip")) +
+                     f" | {row['insufficient']:.2f} |")
+    lines += ["", "Jaccard/RBO/1위/집합 동일: 같은 그룹 변형 쌍 평균 (높을수록 안정). "
+              "뒤집힘: 그룹 안에서 '보류(max cos < MIN_SCORE)' 판정이 갈린 그룹 비율 (낮을수록 안정)."]
+    return "\n".join(lines), out
+
+
+def _default_model():
+    from dotenv import load_dotenv
+
+    import generate
+
+    load_dotenv(ROOT / ".env")
+    return os.environ.get("GEMINI_MODEL") or generate.MODEL
+
+
+def cmd_report(a):
+    if a.set == "stability":
+        text, data = report_stability(a)
+        name = "report_stability"
+    else:
+        text, data = report_quality(a)
+        name = f"report_quality_{a.split}"
+    print(text)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    (OUT_DIR / f"{name}.md").write_text(text + "\n", encoding="utf-8")
+    _write_json(OUT_DIR / f"{name}.json", data)
+    _log(f"저장: {OUT_DIR / (name + '.md')}")
+
+
+# ---------------------------------------------------------------------------
+# export-csv: 사람 검수용 판정 표본 (등급별 층화)
+# ---------------------------------------------------------------------------
+def cmd_export_csv(a):
+    items = {k: rec for k, _, rec in load_split(a.split, a.qa_dir)}
+    model = a.model or _default_model()
+    runs = load_runs("quality")
+    texts = {}
+    for r in runs.values():
+        texts.update(r["texts"])
+    by_qh = {sha1(rec["question"]): (k, rec) for k, rec in items.items()}
+    rows = {0: [], 1: [], 2: []}
+    with open(_judge_cache_path(model), encoding="utf-8") as f:
+        for line in f:
+            d = json.loads(line)
+            if d["qh"] in by_qh and d["h"] in texts:
+                rows[int(d["g"])].append(d)
+    rng = random.Random(SEED)
+    picked = []
+    for g in (2, 1, 0):
+        rng.shuffle(rows[g])
+        picked += rows[g][: -(-a.n // 3)]
+    picked = picked[: a.n]
+    rng.shuffle(picked)  # 등급 순서가 드러나지 않게
+    path = OUT_DIR / f"human_check_{a.split}.csv"
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["no", "qkey", "question", "gold_answer", "chunk_text", "llm_grade", "human_grade(0/1/2)", "memo"])
+        for n, d in enumerate(picked, 1):
+            k, rec = by_qh[d["qh"]]
+            w.writerow([n, k, rec["question"], rec["answer"], texts[d["h"]], d["g"], "", ""])
+    _log(f"{len(picked)}건 → {path}  (human_grade 를 채운 뒤 일치율 확인)")
+
+
+# ---------------------------------------------------------------------------
+def main(argv=None):
+    p = argparse.ArgumentParser(description="AH-PoC 검색 평가 하네스")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def common(sp, qa=True, model=True):
+        if qa:
+            sp.add_argument("--qa-dir", default=str(ROOT.parent / "scps" / "validation_qa"))
+        if model:
+            sp.add_argument("--model", default=None, help="Gemini 모델 (기본: GEMINI_MODEL / generate.MODEL)")
+
+    s = sub.add_parser("sample"); common(s, model=False)
+    s.add_argument("--n", type=int, default=300); s.add_argument("--n-dev", type=int, default=100)
+    s.add_argument("--seed", type=int, default=SEED)
+
+    s = sub.add_parser("stability-gen"); common(s, qa=False)
+    s.add_argument("--n", type=int, default=40); s.add_argument("--sleep", type=float, default=4)
+    s.add_argument("--force", action="store_true")
+
+    s = sub.add_parser("run"); common(s)
+    s.add_argument("--data-dir", required=True); s.add_argument("--bm25-cache", default=None)
+    s.add_argument("--set", default="quality", help="quality | stability | quality,stability")
+    s.add_argument("--configs", default="dense,bm25,hybrid")
+    s.add_argument("--sleep", type=float, default=4); s.add_argument("--force", action="store_true")
+
+    s = sub.add_parser("judge"); common(s)
+    s.add_argument("--split", choices=["dev", "test", "all"], default="dev")
+    s.add_argument("--configs", default=None, help="풀에 넣을 구성 (기본: 저장된 전부)")
+    s.add_argument("--sleep", type=float, default=4)
+
+    s = sub.add_parser("report"); common(s)
+    s.add_argument("--set", choices=["quality", "stability"], default="quality")
+    s.add_argument("--split", choices=["dev", "test", "all"], default="dev")
+    s.add_argument("--configs", default=None); s.add_argument("--ref", default="hybrid")
+
+    s = sub.add_parser("export-csv"); common(s)
+    s.add_argument("--split", choices=["dev", "test", "all"], default="dev")
+    s.add_argument("--n", type=int, default=40)
+
+    a = p.parse_args(argv)
+    {"sample": cmd_sample, "stability-gen": cmd_stability_gen, "run": cmd_run, "judge": cmd_judge,
+     "report": cmd_report, "export-csv": cmd_export_csv}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()
