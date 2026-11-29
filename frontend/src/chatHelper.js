@@ -1,30 +1,3 @@
-export const MOCK_SOURCES = [
-  {
-    num: 1,
-    c_id: 'em_001_1',
-    ds: 'essential_med',
-    src: '대한응급의학회',
-    evidence_type: 'T4',
-    evidence_label: '가이드라인',
-    text: '흉통 또는 호흡곤란 동반 시 응급 질환 가능성을 우선 평가하고 지체 없이 진료받도록 안내한다.',
-    cited: true,
-    score: 0.92,
-    lang: 'ko',
-  },
-  {
-    num: 2,
-    c_id: 'kjm_014_1',
-    ds: 'journal_kr',
-    src: 'KJM',
-    evidence_type: 'T2',
-    evidence_label: '학술지 원저',
-    text: '초기 감별 진단 후 증상이 지속되면 전문의 추적 관찰이 권고된다.',
-    cited: true,
-    score: 0.85,
-    lang: 'ko',
-  },
-];
-
 const SNIPPET_CHARS = 200; // 참고 근거 본문 미리보기 글자 수
 
 // 답변에 실제로 인용된 자료([1], [3] 등)만 고른다
@@ -131,16 +104,3 @@ export function formatHospitals(result) {
 
   return `${title}\n\n${items}${notice}`;
 }
-
-// 목업 모드용 데이터
-export const MOCK_DEPT = {
-  department: '내과',
-  dept_code: 'D001',
-  reason: '목업 추천 이유입니다.',
-  needs_emergency: false,
-};
-
-export const MOCK_HOSPITALS = [
-  { name: '목업내과의원', addr: '서울특별시 강남구 테헤란로 1', tel: '02-000-0000', distance_km: 0.3 },
-  { name: '목업병원', addr: '서울특별시 강남구 강남대로 2', tel: '02-111-1111', distance_km: 0.8 },
-];
