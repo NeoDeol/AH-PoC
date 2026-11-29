@@ -12,6 +12,7 @@ import {
   formatHospitals,
   canOfferHospitals,
 } from './chatHelper';
+import { smallTalkReply } from './smallTalk';
 
 const USE_MOCK = import.meta.env.VITE_USE_MOCK === 'true';
 
@@ -106,6 +107,14 @@ function App() {
     };
     setMessages((prev) => [...prev, userMsg]);
     setInputText('');
+
+    // 인사·잡담이면 백엔드(검색·진료과 추천)를 거치지 않고 바로 답한다
+    const smallTalk = smallTalkReply(trimmed);
+    if (smallTalk) {
+      addBotMessage(smallTalk);
+      return;
+    }
+
     setIsTyping(true);
 
     // 2. 백엔드(RAG API) 연동 또는 목업 응답
