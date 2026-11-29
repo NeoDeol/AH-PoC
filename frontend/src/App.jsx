@@ -17,11 +17,12 @@ const USE_MOCK = import.meta.env.VITE_USE_MOCK === 'true';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
 
-// 목업 모드: RAG 백엔드 대신 Vite 개발 서버의 Gemini 목업 엔드포인트(mockGemini.js)를 호출한다
+// 목업 모드: 답변·근거·진료과만 Vite 개발 서버의 Gemini 목업 엔드포인트(mockGemini.js)로 만든다.
+// 병원 검색은 목업 모드에서도 실제 백엔드(/api/hospitals)를 쓴다.
 const CHAT_URL = USE_MOCK ? '/mock-api/chat' : `${API_BASE_URL}/api/chat`;
-const HOSPITALS_URL = USE_MOCK ? '/mock-api/hospitals' : `${API_BASE_URL}/api/hospitals`;
+const HOSPITALS_URL = `${API_BASE_URL}/api/hospitals`;
 const MOCK_NOTICE =
-  '\n\n_(목업 모드: 답변·참고 근거·추천 진료과는 Gemini가 생성한 예시 데이터이며 실제 검색 결과가 아닙니다.)_';
+  '\n\n_(답변·참고 근거·추천 진료과는 Gemini가 생성한 예시 데이터이며 실제 검색 결과가 아닙니다.)_';
 
 // 위치를 못 받은 이유별 안내 문구
 const LOCATION_ERRORS = {
@@ -248,18 +249,7 @@ function App() {
       }
       const result = await response.json();
 
-      let text = formatHospitals(result);
-
-      // 목업 모드: 병원은 Gemini가 만든 예시 데이터이므로, 받은 위치를 함께 표시
-      if (USE_MOCK) {
-        const { lat, lon } = locationRef.current;
-        text +=
-          `\n\n_(Gemini가 생성한 예시 데이터입니다. 받은 위치: ${lat.toFixed(5)}, ${lon.toFixed(5)} — ` +
-          // 공백이 있으면 마크다운 링크가 깨지므로 이름을 인코딩한다
-          `[지도에서 보기](https://map.kakao.com/link/map/${encodeURIComponent('내 위치')},${lat},${lon}))_`;
-      }
-
-      addBotMessage(text);
+      addBotMessage(formatHospitals(result));
     } catch (error) {
       console.error('Error:', error);
       addBotMessage(
