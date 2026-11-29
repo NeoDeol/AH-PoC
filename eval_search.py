@@ -293,14 +293,23 @@ def cmd_stability_gen(a):
 # ---------------------------------------------------------------------------
 # run: 구성별 상위 K_EVAL개 결과 + 지연 저장
 # ---------------------------------------------------------------------------
-# 구성 = search.search() 에 넘길 인자. 새 구성은 여기에 추가한다.
+# 구성 = (search.search() 에 넘길 인자, 필요한 BM25 토크나이저). 새 구성은 여기에 추가한다.
+# 토크나이저가 다른 구성은 한 번의 run에 섞을 수 없다 (search는 BM25 인덱스를 하나만 올림).
 CONFIGS = {
-    "dense": {"mode": "dense"},
-    "bm25": {"mode": "bm25"},
-    "hybrid": {"mode": "hybrid"},
+    "dense": ({"mode": "dense"}, None),
+    "bm25": ({"mode": "bm25"}, "bm25s"),            # 예전 어절 단위
+    "hybrid": ({"mode": "hybrid"}, "bm25s"),
+    "bm25_morph": ({"mode": "bm25"}, "morph"),      # kiwi 형태소 (tokenizer.py)
+    "hybrid_morph": ({"mode": "hybrid"}, "morph"),
+    # 특수 구성: 현재 서비스 경로 그대로 (generate._retrieve: 원 질문 검색 → max cos ≥ MIN_SCORE면
+    # Gemini 확장 검색어(ko/en)로도 검색해 코사인순 병합). Gemini 호출이 들어가 품질셋은 dev만 실행.
+    "gen_retrieve": ({"mode": "hybrid"}, "bm25s"),
+    "gen_retrieve_morph": ({"mode": "hybrid"}, "morph"),
 }
-# 특수 구성: 현재 서비스 경로 그대로 (generate._retrieve: 원 질문 검색 → 0.60 넘으면 Gemini 확장 검색 병합)
-SPECIAL = {"gen_retrieve"}
+
+
+def _is_gen(cfg):
+    return cfg.startswith("gen_retrieve")
 
 
 def _run_path(set_name, cfg):
@@ -308,53 +317,64 @@ def _run_path(set_name, cfg):
 
 
 def cmd_run(a):
+    import functools
+
     import search
 
     configs = a.configs.split(",")
     for c in configs:
-        if c not in CONFIGS and c not in SPECIAL:
-            raise ValueError(f"알 수 없는 구성: {c} (가능: {list(CONFIGS) + sorted(SPECIAL)})")
+        if c not in CONFIGS:
+            raise ValueError(f"알 수 없는 구성: {c} (가능: {list(CONFIGS)})")
     sets = a.set.split(",")
     jobs = []  # (set, cfg)
     for s in sets:
         for c in configs:
-            if c == "gen_retrieve" and s == "quality":
-                continue  # 서비스 경로는 Gemini 호출이 들어가므로 안정성셋에서만
             if a.force or not _run_path(s, c).exists():
                 jobs.append((s, c))
     if not jobs:
         _log("모든 구성의 결과가 이미 있음 (--force로 다시 실행)")
         return
     todo = sorted({c for _, c in jobs})
-    need_bm25 = any(CONFIGS.get(c, {}).get("mode", "hybrid") in ("bm25", "hybrid") for c in todo)
+    toks = {CONFIGS[c][1] for c in todo if CONFIGS[c][0]["mode"] in ("bm25", "hybrid")}
+    if len(toks) > 1:
+        raise ValueError(f"토크나이저가 다른 구성이 섞임 {toks} → run을 나눠 실행")
+    tok = toks.pop() if toks else None
     t0 = time.time()
-    search.load(a.data_dir, bm25_cache=a.bm25_cache, use_bm25=need_bm25)
+    search.load(a.data_dir, bm25_cache=a.bm25_cache, use_bm25=tok is not None,
+                bm25_tokenizer=tok or None)
     load_sec = time.time() - t0
     rss_after_load = peak_rss_mb()
 
-    gen = None
-    if "gen_retrieve" in todo:
-        gen = setup_gemini(a.model, search_fn=search.search)
-
     import generate
+
+    gen = None
+    if any(_is_gen(c) for c in todo):
+        gen = setup_gemini(a.model, search_fn=search.search)
 
     min_score = generate.MIN_SCORE
     set_items = {s: (load_split("all", a.qa_dir) if s == "quality" else load_stability()) for s in sets}
+    dev_keys = set(_read_json(QUESTIONS_PATH)["dev"]) if "quality" in sets else set()
     for set_name, cfg in jobs:
+        kwargs = CONFIGS[cfg][0]
         items = set_items[set_name]
+        if _is_gen(cfg) and set_name == "quality":
+            items = [it for it in items if it[0] in dev_keys]
+        if _is_gen(cfg):
+            generate._search_fn = functools.partial(search.search, **kwargs)
         _log(f"[{set_name}] {cfg}: {len(items)}개 질의")
-        search.search(items[0][1], k=K_EVAL, **CONFIGS.get(cfg, {}))  # 워밍업
+        search.search(items[0][1], k=K_EVAL, **kwargs)  # 워밍업
         results, lat, gate, texts, queries_used = {}, {}, {}, {}, {}
         for n, (qkey, q, _) in enumerate(items, 1):
             t = time.perf_counter()
-            if cfg == "gen_retrieve":
-                chunks, top, qs = gen._retrieve(q, k=K_MAIN)
+            if _is_gen(cfg):
+                chunks, top, qs = gen._retrieve(q, k=K_MAIN)  # 서비스와 같은 k=5
                 queries_used[qkey] = qs
-                time.sleep(a.sleep if len(qs) > 1 else 0)  # Gemini 호출 간격
             else:
-                chunks = search.search(q, k=K_EVAL, **CONFIGS[cfg])
+                chunks = search.search(q, k=K_EVAL, **kwargs)
                 top = max((c["score"] for c in chunks[:K_MAIN]), default=0.0)
             lat[qkey] = time.perf_counter() - t
+            if _is_gen(cfg) and len(qs) > 1:
+                time.sleep(a.sleep)  # Gemini 호출 간격 (지연 측정에는 넣지 않음)
             gate[qkey] = {"top": round(float(top), 4), "insufficient": bool(top < min_score)}
             results[qkey] = []
             for c in chunks:
@@ -367,7 +387,9 @@ def cmd_run(a):
                 _log(f"  {n}/{len(items)}")
         lv = np.array(list(lat.values()))
         _write_json(_run_path(set_name, cfg), {
-            "config": cfg, "kwargs": CONFIGS.get(cfg, {}), "set": set_name,
+            "config": cfg, "kwargs": kwargs, "bm25_tokenizer": CONFIGS[cfg][1], "set": set_name,
+            "k_saved": K_MAIN if _is_gen(cfg) else K_EVAL,
+            "tokenizer_version": search._tok.version if search._tok else None,
             "created": datetime.now().isoformat(timespec="seconds"),
             "data_dir": str(a.data_dir), "env": env_info(),
             "load_sec": round(load_sec, 1), "rss_after_load_mb": rss_after_load,
@@ -556,6 +578,8 @@ def report_quality(a):
                     g = 0
                 ranked.append(g)
             for m, v in quality_metrics(ranked, pool_grades).items():
+                if m == "recall10" and runs[c].get("k_saved", K_EVAL) < K_EVAL:
+                    v = None  # 상위 5개만 저장된 구성(서비스 경로)은 Recall@10 계산 불가
                 per[c][m].append(v)
 
     lines = [f"## 품질 ({a.split}, n={len(items)}, 판정 모델 {model}, 프롬프트 {JUDGE_PROMPT_VER})", ""]

@@ -2,6 +2,7 @@
 AH-PoC  A. 검색 모듈
 
 하이브리드 검색: BGE-M3 Dense (FAISS fp16) + BM25 (bm25s) → RRF 결합
+BM25 토크나이저: "morph"(기본, tokenizer.py: kiwi 형태소 + 영어 어간) | "bm25s"(예전 어절 단위, 비교용)
 
 사용법 (Colab):
     import search
@@ -31,12 +32,14 @@ MIN_CHARS = 50          # 이보다 짧은 청크("화", "1." 같은 조각)는 
 RRF_K = 60              # RRF 상수 (일반적인 기본값)
 CANDIDATES = 50         # Dense / BM25 각각에서 가져올 후보 수
 ADD_BATCH = 50_000      # 인덱스에 나눠 넣는 단위 (메모리 절약)
+BM25_TOKENIZER = "morph"  # "morph" | "bm25s"
 
 # ---------------------------------------------------------------------------
 # 전역 상태 (load() 후 채워짐)
 # ---------------------------------------------------------------------------
 _index = None       # faiss 인덱스 (fp16)
 _bm25 = None        # bm25s 인덱스
+_tok = None         # MedTokenizer (BM25_TOKENIZER == "morph"일 때). 색인과 질의가 같은 객체를 쓴다
 _model = None       # BGE-M3
 _texts = None       # list[str]
 _meta = None        # dict of np.array: c_id, src, lang, ds
@@ -88,30 +91,71 @@ def _build_faiss(emb_path):
     return index
 
 
-def _tokenize(texts, show_progress=False):
+def _bm25_cache_dir(cache_dir, tokenizer):
+    """토크나이저가 다르면 캐시 폴더도 달라야 한다. 예전 어절 캐시(bm25s)는 원래 경로 그대로."""
+    if not cache_dir or tokenizer == "bm25s":
+        return cache_dir
+    return f"{cache_dir.rstrip('/').rstrip(chr(92))}_{_tok.version}"
+
+
+def _query_tokens(question):
+    """질의 토큰 (색인과 같은 토크나이저)"""
+    if BM25_TOKENIZER == "morph":
+        return _tok.tokenize(question)
     import bm25s
-    # 영어 불용어만 제거. 한국어는 어절 단위 (형태소 분석은 다음 단계 과제)
-    return bm25s.tokenize(texts, stopwords="en", lower=True,
-                          return_ids=False, show_progress=show_progress)
+    # 영어 불용어만 제거. 한국어는 어절 단위
+    return bm25s.tokenize([question], stopwords="en", lower=True,
+                          return_ids=False, show_progress=False)[0]
+
+
+def _fingerprint(texts):
+    import hashlib
+    h = hashlib.sha1()
+    for t in (texts[0], texts[len(texts) // 2], texts[-1]):
+        h.update(t.encode("utf-8"))
+    return {"n": len(texts), "sha1": h.hexdigest(), "tokenizer": BM25_TOKENIZER,
+            "version": _tok.version if _tok else "bm25s"}
 
 
 def _build_bm25(texts, cache_dir=None):
     import bm25s
 
+    fp = _fingerprint(texts)
+    fp_path = os.path.join(cache_dir, "ah_fingerprint.json") if cache_dir else None
     if cache_dir and os.path.exists(os.path.join(cache_dir, "params.index.json")):
+        if fp_path and os.path.exists(fp_path):
+            with open(fp_path, encoding="utf-8") as f:
+                saved = json.load(f)
+            if saved != fp:
+                raise ValueError(f"BM25 캐시가 현재 청크/토크나이저와 다름: {cache_dir} "
+                                 f"(캐시 {saved}, 현재 {fp}) → 폴더를 지우거나 다른 경로를 쓰세요")
         _log(f"BM25 캐시 불러오기: {cache_dir}")
         return bm25s.BM25.load(cache_dir)
 
-    _log("BM25 인덱스 생성 (처음 1회, 수 분 소요)")
-    # 문자열 대신 정수 id로 토큰화해야 메모리를 덜 씀 (56만 청크 기준 최대 3~4GB)
-    tokens = bm25s.tokenize(texts, stopwords="en", lower=True,
-                            return_ids=True, show_progress=True)
+    t0 = time.time()
+    if BM25_TOKENIZER == "morph":
+        _log(f"BM25 인덱스 생성 (형태소 {_tok.version}, 처음 1회, 수 분~수십 분 소요)")
+        # 문자열 리스트를 쌓지 않고 바로 정수 id로 바꿔 메모리를 아낀다
+        vocab, ids = {}, []
+        for n, toks in enumerate(_tok.tokenize_many(texts), 1):
+            ids.append([vocab.setdefault(t, len(vocab)) for t in toks])
+            if n % 100_000 == 0:
+                _log(f"  토큰화 {n:,}/{len(texts):,} (어휘 {len(vocab):,}, {time.time() - t0:.0f}초)")
+        corpus = (ids, vocab)
+    else:
+        _log("BM25 인덱스 생성 (어절 단위, 처음 1회, 수 분 소요)")
+        # 문자열 대신 정수 id로 토큰화해야 메모리를 덜 씀 (56만 청크 기준 최대 3~4GB)
+        corpus = bm25s.tokenize(texts, stopwords="en", lower=True,
+                                return_ids=True, show_progress=True)
     retriever = bm25s.BM25()
-    retriever.index(tokens, show_progress=True)
-    del tokens
+    retriever.index(corpus, show_progress=True)
+    del corpus
     gc.collect()
+    _log(f"BM25 인덱스 완료 ({time.time() - t0:.0f}초)")
     if cache_dir:
         retriever.save(cache_dir)
+        with open(fp_path, "w", encoding="utf-8") as f:
+            json.dump(fp, f)
         _log(f"BM25 캐시 저장: {cache_dir}")
     return retriever
 
@@ -129,13 +173,22 @@ def _load_model(device=None):
     return model
 
 
-def load(data_dir, bm25_cache=None, device=None, use_bm25=True):
+def load(data_dir, bm25_cache=None, device=None, use_bm25=True, bm25_tokenizer=None,
+         with_predicates=True, userdict=None):
     """
-    data_dir   : emb.npy, chunks.jsonl.gz 가 있는 폴더
-    bm25_cache : BM25 인덱스를 저장/불러올 폴더 (Drive 경로 권장, 두 번째부터 빠름)
-    use_bm25   : False면 Dense 검색만 사용 (메모리 부족 시)
+    data_dir        : emb.npy, chunks.jsonl.gz 가 있는 폴더
+    bm25_cache      : BM25 인덱스를 저장/불러올 폴더 (Drive 경로 권장, 두 번째부터 빠름)
+                      형태소 토크나이저면 끝에 _<버전>이 붙는다 (예: bm25_index_k1v)
+    use_bm25        : False면 Dense 검색만 사용 (메모리 부족 시)
+    bm25_tokenizer  : "morph"(기본) | "bm25s"(예전 어절 단위)
+    with_predicates : 형태소 BM25에서 동사·형용사 원형 포함 여부
+    userdict        : kiwi 사용자 사전 TSV (tokenizer.build_userdict로 생성)
     """
-    global _index, _bm25, _model, _texts, _meta, _short
+    global _index, _bm25, _model, _texts, _meta, _short, _tok, BM25_TOKENIZER
+    if bm25_tokenizer:
+        if bm25_tokenizer not in ("morph", "bm25s"):
+            raise ValueError(f"bm25_tokenizer: morph | bm25s (받은 값 {bm25_tokenizer})")
+        BM25_TOKENIZER = bm25_tokenizer
     t0 = time.time()
 
     _texts, _meta = _load_chunks(os.path.join(data_dir, "chunks.jsonl.gz"))
@@ -147,7 +200,12 @@ def load(data_dir, bm25_cache=None, device=None, use_bm25=True):
         raise ValueError(f"임베딩 {_index.ntotal:,}개 ≠ 청크 {len(_texts):,}개")
     _log(f"FAISS 인덱스 {_index.ntotal:,}개 ({time.time() - t0:.0f}초)")
 
-    _bm25 = _build_bm25(_texts, bm25_cache) if use_bm25 else None
+    _bm25 = None
+    if use_bm25:
+        if BM25_TOKENIZER == "morph":
+            from tokenizer import MedTokenizer
+            _tok = MedTokenizer(with_predicates=with_predicates, userdict=userdict)
+        _bm25 = _build_bm25(_texts, _bm25_cache_dir(bm25_cache, BM25_TOKENIZER))
     _model = _load_model(device)
     _log(f"준비 완료 ({time.time() - t0:.0f}초)")
 
@@ -169,10 +227,9 @@ def _dense(qv, n):
 def _sparse(question, n):
     if _bm25 is None:
         return []
-    q_tokens = _tokenize([question])
     # 질문의 단어가 모두 사전에 없으면 bm25s가 에러를 내므로 빈 결과로 처리
     vocab = _bm25.vocab_dict
-    q_tokens = [[t for t in q_tokens[0] if t in vocab]]
+    q_tokens = [[t for t in _query_tokens(question) if t in vocab]]
     if not q_tokens[0]:
         return []
     ids, scores = _bm25.retrieve(q_tokens, k=n, show_progress=False)
