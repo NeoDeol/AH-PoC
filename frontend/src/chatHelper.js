@@ -90,6 +90,21 @@ export function formatDeptRecommendation(dept) {
   return parts.join('\n\n');
 }
 
+// 병원 좌표로 카카오맵 지도·길찾기 링크를 만든다. 좌표가 없으면 빈 문자열.
+// 카카오맵 링크 형식은 "이름,위도,경도"라서 이름의 쉼표를 공백으로 바꾼다.
+function kakaoMapLinks(h) {
+  if (h.lat == null || h.lon == null) return '';
+  // 괄호는 마크다운 링크 문법을 깨뜨릴 수 있어 함께 인코딩한다
+  const name = encodeURIComponent(String(h.name).replace(/,/g, ' '))
+    .replace(/\(/g, '%28')
+    .replace(/\)/g, '%29');
+  const place = `${name},${h.lat},${h.lon}`;
+  return (
+    ` · [지도](https://map.kakao.com/link/map/${place})` +
+    ` · [길찾기](https://map.kakao.com/link/to/${place})`
+  );
+}
+
 // 근처 병원 검색 결과(find_nearby)를 마크다운으로 변환한다.
 export function formatHospitals(result) {
   const isEmergency = result?.type === 'emergency';
@@ -106,7 +121,7 @@ export function formatHospitals(result) {
   const items = list
     .map((h, i) => {
       const dist = h.distance_km != null ? ` · ${h.distance_km}km` : '';
-      return `${i + 1}. **${h.name}**${dist}\n   ${h.addr} · ☎ ${h.tel}`;
+      return `${i + 1}. **${h.name}**${dist}\n   ${h.addr} · ☎ ${h.tel}${kakaoMapLinks(h)}`;
     })
     .join('\n');
 
