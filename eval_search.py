@@ -417,6 +417,89 @@ JSON으로만 답합니다: {"ko": "...", "en": "..."}
 - 질문에 없는 병명을 추측해서 넣지 않습니다."""
 
 
+# ---------------------------------------------------------------------------
+# main 병합 후(2026-11-30): 서비스 generate.py 가 '확장 → 검색 → 보류' 순서·NONE 규칙·MIN_SCORE 0.50 으로 바뀌었다.
+# 지금까지의 모든 평가 결과(gen_retrieve_*, v1 확장 캐시)는 예전 서비스 로직 기준이므로, 그 로직을 여기에 고정해 두고
+# generate.py 가 바뀌어도 같은 방식으로 다시 돌릴 수 있게 한다. 임계값도 서비스 값이 아니라 평가에서 명시한 값을 쓴다.
+# ---------------------------------------------------------------------------
+LEGACY_MIN_SCORE = 0.60   # 저장된 모든 run 이 쓴 임계값. 서비스(generate.MIN_SCORE)는 0.50 으로 바뀜 → --min-score 로 명시
+SYS_QUERY_LEGACY = """사용자의 건강 질문을 의학 문서 검색용 검색어로 바꿉니다.
+- ko: 핵심 의학 용어 위주의 한국어 검색어 (구어체는 의학 용어로. 예: "열이나" → "발열")
+- en: 같은 내용의 영어 검색어
+- 질문에 없는 병명을 추측해서 넣지 않습니다.
+JSON으로만 답합니다: {"ko": "...", "en": "..."}"""   # 2026-11-30 이전 서비스 확장 프롬프트(JSON 출력). v1 확장 캐시·gen_retrieve_* 의 기준
+NONE_SOURCE = "svc"   # NONE 규칙 평가가 쓰는 프롬프트: "svc" = 서비스 generate.SYS_QUERY + generate.parse_expansion 그대로, "v2" = 평가 전용 SYS_QUERY_V2
+
+
+def _legacy_expand(gen, question):
+    """예전 generate.expand_query: → [원 질문, ko, en], 실패하면 [원 질문]"""
+    queries = [question]
+    try:
+        raw = gen._call(question, SYS_QUERY_LEGACY, retries=1, json_mode=True)
+        d = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+        for key in ("ko", "en"):
+            q = str(d.get(key) or "").strip()
+            if q and q not in queries:
+                queries.append(q)
+    except Exception as e:
+        _log(f"검색어 확장 실패 → 원 질문만 사용 ({str(e)[:60]})")
+    return queries
+
+
+def _retrieve_legacy(search_fn, question, k, min_score, expand_fn):
+    """예전 generate._retrieve(원 질문 검색 → 최고 코사인 ≥ min_score 일 때만 확장 → 코사인순 병합)를 그대로 옮긴 것.
+    → (청크 k개, 원 질문 기준 최고 점수, 사용한 검색어들)"""
+    first = search_fn(question, k=k)
+    top = max((c["score"] for c in first), default=0.0)
+    if top < min_score:
+        return first, top, [question]
+    queries = expand_fn(question)
+    merged = {}
+    for q, chunks in [(question, first)] + [(q, search_fn(q, k=k)) for q in queries[1:]]:
+        for c in chunks:
+            key = c.get("id", c["c_id"])
+            if key not in merged or c["score"] > merged[key]["score"]:
+                merged[key] = dict(c, query=q)
+    best = sorted(merged.values(), key=lambda c: -c["score"])[:k]
+    return best, top, queries
+
+
+def _none_prompt_text(src=None):
+    src = src or NONE_SOURCE
+    if src == "svc":
+        import generate
+        return generate.SYS_QUERY
+    return SYS_QUERY_V2
+
+
+def _expansions_none_path(model, src=None):
+    src = src or NONE_SOURCE
+    if src == "svc":
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", model)
+        return OUT_DIR / f"expansions_svc_{safe}.json"
+    return _expansions_v2_path(model)
+
+
+def load_expansions_none(model, src=None):
+    """NONE 규칙 평가용 확장 캐시 {sha1(질문): {"status", "queries", "raw", "prompt"}}"""
+    return _read_json(_expansions_none_path(model, src), {})
+
+
+def _parse_none_source(src, question, raw):
+    """응답 → (status, queries, extra). svc: 서비스의 generate.parse_expansion 결과를 그대로 (NONE → none, 형식 오류·거부 문구뿐 → bad
+    = 서비스처럼 원 질문만 검색), v2: parse_expansion_v2"""
+    if src == "svc":
+        import generate
+        parsed = generate.parse_expansion(raw, question)
+        if parsed == []:
+            return "none", [question], {}
+        if parsed is None:
+            return "bad", [question], {"refused": bool(generate._REFUSAL.search(raw or ""))}
+        return "ok", list(parsed), {}
+    status, queries = parse_expansion_v2(question, raw)
+    return status, queries, {}
+
+
 def _expansions_v2_path(model):
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", model)
     return OUT_DIR / f"expansions_{EXPAND_V2_VER}_{safe}.json"
@@ -533,7 +616,7 @@ def cmd_run(a):
                              f"먼저 `expand-gen` 실행 (Gemini 한도가 풀린 뒤)")
     exp_v2 = None
     if EXPAND_FIRST_NONE in todo:  # 수정 프롬프트(v2) 확장 검색어가 다 있어야 함 (expand-gen --prompt v2)
-        exp_v2 = load_expansions_v2(_default_model())
+        exp_v2 = load_expansions_none(_default_model())
         miss = set()
         for s_ in sets:
             its = load_set(s_, a.qa_dir)
@@ -542,8 +625,8 @@ def cmd_run(a):
                 its = [it for it in its if it[0] in dev]
             miss |= {q for _, q, _ in its if sha1(q) not in exp_v2}
         if miss:
-            raise ValueError(f"{EXPAND_FIRST_NONE}: 수정 프롬프트(v2) 확장 검색어가 없는 질의 {len(miss)}개 → "
-                             f"먼저 `expand-gen --prompt v2` 실행 (Gemini 호출)")
+            raise ValueError(f"{EXPAND_FIRST_NONE}: NONE 규칙용({NONE_SOURCE}) 확장 검색어가 없는 질의 {len(miss)}개 → "
+                             f"먼저 `expand-gen --prompt {NONE_SOURCE}` 실행 (Gemini 호출)")
     t0 = time.time()
     search.load(a.data_dir, bm25_cache=a.bm25_cache, use_bm25=tok is not None,
                 bm25_tokenizer=tok or None)
@@ -581,7 +664,8 @@ def cmd_run(a):
             from sentence_transformers import CrossEncoder
             ce = CrossEncoder(RERANKER, max_length=512, device="cpu")
 
-    min_score = generate.MIN_SCORE
+    min_score = getattr(a, "min_score", LEGACY_MIN_SCORE)   # 서비스 값(generate.MIN_SCORE)이 아니라 평가에서 명시한 값
+    _log(f"보류 임계값 {min_score} (서비스 generate.MIN_SCORE = {generate.MIN_SCORE})")
     set_items = {s: load_set(s, a.qa_dir) for s in sets}
     dev_keys = set(_read_json(QUESTIONS_PATH)["dev"]) if "quality" in sets else set()
     for set_name, cfg in jobs:
@@ -589,8 +673,6 @@ def cmd_run(a):
         items = set_items[set_name]
         if _is_gen(cfg) and set_name == "quality":
             items = [it for it in items if it[0] in dev_keys]
-        if _is_gen(cfg):
-            generate._search_fn = functools.partial(search.search, **kwargs)
         _log(f"[{set_name}] {cfg}: {len(items)}개 질의")
         search.search(items[0][1], k=K_EVAL, **kwargs)  # 워밍업
         results, lat, gate, texts, queries_used = {}, {}, {}, {}, {}
@@ -613,12 +695,13 @@ def cmd_run(a):
                 chunks, top, none_flag = _expand_first_none(search, ent, kwargs)
                 qs = ["NONE"] if none_flag else list(ent["queries"])
                 queries_used[qkey] = qs
-            elif _is_gen(cfg):
+            elif _is_gen(cfg):   # 예전 순서(원 질문 점수로 먼저 보류 → 통과한 질의만 확장): 서비스 코드가 바뀌어도 그대로 재현
                 if replay:
                     saved = replay[set_name].get(qkey)
-                    gen.expand_query = lambda qq, s=saved: list(s) if s else [qq]
-                chunks, top, qs = gen._retrieve(q, k=K_MAIN)  # 서비스와 같은 k=5
-                gen.expand_query = orig_expand
+                    expand_fn = lambda qq, s=saved: list(s) if s else [qq]
+                else:
+                    expand_fn = lambda qq: _legacy_expand(gen, qq)
+                chunks, top, qs = _retrieve_legacy(functools.partial(search.search, **kwargs), q, K_MAIN, min_score, expand_fn)
                 queries_used[qkey] = qs
             else:
                 chunks = search.search(q, k=K_EVAL, **kwargs)
@@ -974,7 +1057,7 @@ def cmd_gate_diag(a):
     import generate
 
     model = a.model or _default_model()
-    thr = generate.MIN_SCORE
+    thr = getattr(a, "min_score", LEGACY_MIN_SCORE)
     no_llm = a.no_llm
     cache = _gate_llm_cache(model)   # Gemini 호출은 gate-llm 이 하고 여기서는 공용 캐시만 읽는다 (없으면 '대기')
 
@@ -1149,14 +1232,21 @@ def _chunk_set_hash(texts):
 
 
 def _gate_llm_cache(model):
-    """공용 Gemini 보류 판정 캐시 (gate-diag·gate-eval·gate-llm이 같은 파일): {(질문 해시, 청크 집합 해시, 반복 번호): 보류 여부}"""
+    """공용 Gemini 보류 판정 캐시 (gate-diag·gate-eval·gate-llm이 같은 파일): {(질문 해시, 청크 집합 해시, 반복 번호): 보류 여부}
+    보류 여부는 저장된 답변 원문을 서비스의 현재 규칙(generate.is_insufficient: 고정 문구가 있고 인용 번호가 없을 때만 보류)으로
+    다시 판정한다. 서비스 규칙이 바뀌어도 Gemini 를 다시 부르지 않고 같은 기준으로 맞출 수 있다."""
+    import generate
+
     cache, p = {}, _gate_llm_path(model)
     if p.exists():
         with open(p, encoding="utf-8") as f:
             for line in f:
                 if line.strip():
                     d = json.loads(line)
-                    cache[(d["qh"], d["fh"], d["rep"])] = d["insufficient"]
+                    ins = d["insufficient"]
+                    if d.get("answer") is not None:
+                        ins = generate.is_insufficient(d["answer"])
+                    cache[(d["qh"], d["fh"], d["rep"])] = ins
     return cache
 
 
@@ -1215,7 +1305,7 @@ def cmd_gate_eval(a):
         gen = setup_gemini(a.model)
         fails = 0
         for q in need_exp:
-            qs = gen.expand_query(q)
+            qs = _legacy_expand(gen, q)
             if len(qs) > 1:
                 exp[sha1(q)] = qs
                 fails = 0
@@ -1412,27 +1502,31 @@ def _with_rate_limit_retry(fn, tries=4, wait=65, net_tries=20, net_wait=30):
 #   용도: ① xcos 기준(원 질문+확장 검색어 max cos) ② 확장→검색→보류 순서 구성(gen_expandfirst_morph)
 # ---------------------------------------------------------------------------
 def _expand_gen_v2(a):
-    """수정 프롬프트(SYS_QUERY_V2)로 확장 검색어를 별도 캐시(expansions_x2_<모델>.json)에 생성. 재개 가능."""
+    """NONE 규칙 평가용 확장 검색어를 별도 캐시에 생성. 재개 가능.
+    --prompt svc: 서비스 generate.SYS_QUERY + generate.parse_expansion 그대로 (expansions_svc_<모델>.json)
+    --prompt v2 : 평가 전용 SYS_QUERY_V2 (expansions_x2_<모델>.json)"""
+    src = a.prompt
+    prompt_text = _none_prompt_text(src)
     pos_q, neg_q, stab, all_q, _ = _gate_sets(a)
     dev_all = [q for _, q, _ in load_split("dev", a.qa_dir)]
     hold = [t for _, t, _ in load_holdout()] if HOLDOUT_PATH.exists() else []
     qs = list(dict.fromkeys(all_q + dev_all + hold))
     model = a.model or _default_model()
-    exp = load_expansions_v2(model)
+    exp = load_expansions_none(model, src)
     need = [q for q in qs if sha1(q) not in exp]
     grp = {"dev": set(dev_all), "무관": {t for t, _ in neg_q}, "안정성셋": {t for _, ts in stab for t in ts},
            "확인용(holdout)": set(hold)}
     lock = _read_json(HOLDOUT_PATH, {}).get("prompt_sha1") if hold else None
-    cur_h = sha1(SYS_QUERY_V2)
+    cur_h = sha1(prompt_text)
     if lock and lock != cur_h:
-        _log(f"⚠ SYS_QUERY_V2 가 확인용 세트 잠금({lock[:12]}) 이후 바뀜({cur_h[:12]}): 이 세트를 보고 고친 것이 아닌지 확인하세요. "
-             f"의도한 변경이면 offtopic_holdout.json 의 prompt_sha1 을 갱신하고 기존 v2 캐시를 지운 뒤 다시 생성")
-    _log(f"[v2 프롬프트] 질의 {len(qs)}개 중 캐시에 있음 {len(qs) - len(need)}개, 필요 {len(need)}개 "
+        _log(f"⚠ 쓰려는 프롬프트({src})가 확인용 세트 잠금({lock[:12]})과 다름({cur_h[:12]}): 이 세트를 보고 고친 것이 아닌지 확인하세요. "
+             f"의도한 변경이면 offtopic_holdout.json 의 prompt_sha1 을 갱신하고 기존 캐시를 지운 뒤 다시 생성")
+    _log(f"[{src} 프롬프트] 질의 {len(qs)}개 중 캐시에 있음 {len(qs) - len(need)}개, 필요 {len(need)}개 "
          + "(" + ", ".join(f"{k} {sum(q in v for q in need)}" for k, v in grp.items()) + f") → Gemini 호출 {len(need)}회")
     if a.plan or not need:
         return
     gen = setup_gemini(a.model)
-    path = _expansions_v2_path(gen.MODEL)
+    path = _expansions_none_path(gen.MODEL, src)
     calls = fails = 0
     for q in need:
         if a.budget and calls >= a.budget:
@@ -1440,7 +1534,7 @@ def _expand_gen_v2(a):
             break
         calls += 1
         try:
-            raw = _with_rate_limit_retry(lambda: gen._call(q, SYS_QUERY_V2, retries=2, json_mode=False))
+            raw = _with_rate_limit_retry(lambda: gen._call(q, prompt_text, retries=2, json_mode=False))
         except DailyLimit:
             _log("Gemini 일일 한도 초과 → 중단 (저장된 만큼은 유지, 다음에 이어서)")
             break
@@ -1455,8 +1549,8 @@ def _expand_gen_v2(a):
                 break
             continue
         fails = 0
-        status, queries = parse_expansion_v2(q, raw)
-        exp[sha1(q)] = {"status": status, "queries": queries, "raw": raw[:300], "prompt": cur_h[:12]}
+        status, queries, extra = _parse_none_source(src, q, raw)
+        exp[sha1(q)] = dict({"status": status, "queries": queries, "raw": raw[:300], "prompt": cur_h[:12]}, **extra)
         _write_json(path, exp)
         time.sleep(a.sleep)
     _write_json(path, exp)
@@ -1466,7 +1560,7 @@ def _expand_gen_v2(a):
 
 
 def cmd_expand_gen(a):
-    if getattr(a, "prompt", "v1") == "v2":
+    if getattr(a, "prompt", "v1") in ("v2", "svc"):
         return _expand_gen_v2(a)
     pos_q, neg_q, stab, all_q, _ = _gate_sets(a)
     dev_all = [q for _, q, _ in load_split("dev", a.qa_dir)]
@@ -1488,7 +1582,7 @@ def cmd_expand_gen(a):
             break
         calls += 1
         try:
-            raw = _with_rate_limit_retry(lambda: gen._call(q, gen.SYS_QUERY, retries=2, json_mode=True))
+            raw = _with_rate_limit_retry(lambda: gen._call(q, SYS_QUERY_LEGACY, retries=2, json_mode=True))
             d = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
         except DailyLimit:
             _log("Gemini 일일 한도 초과 → 중단 (캐시에 저장된 만큼은 유지, 다음에 이어서)")
@@ -1526,6 +1620,7 @@ def cmd_expand_gen(a):
 #   기준문 호출은 ①과 ②가 겹치므로 한 번만 센다. 서비스의 RAG 답변 프롬프트(SYS_RAG)를 그대로 사용.
 # ---------------------------------------------------------------------------
 def cmd_gate_llm(a):
+    import generate
     import search
 
     pos_q, neg_q, stab, all_q, _ = _gate_sets(a)
@@ -1596,7 +1691,7 @@ def cmd_gate_llm(a):
                     break
                 continue
             fails = 0
-            ins = gen.INSUFFICIENT.rstrip(".") in text
+            ins = generate.is_insufficient(text)   # 서비스와 같은 규칙 (문구가 있고 인용 번호가 없을 때만 보류)
             fout.write(json.dumps({"qh": k[0], "fh": k[1], "rep": k[2], "insufficient": ins,
                                    "tags": sorted(c["tags"]), "answer": text}, ensure_ascii=False) + "\n")
             fout.flush()
@@ -1653,7 +1748,7 @@ def cmd_route_check(a):
             _write_json(path, cache)
             time.sleep(a.sleep)
     # 보고서: 라우터가 거른 수 / 검색 경로로 온 수, 검색 경로로 온 것 중 NONE 규칙·점수 보류 결과
-    v2c = load_expansions_v2(model)
+    v2c = load_expansions_none(model)
     gate_cur = {}
     for setn in ("offtopic", "holdout"):
         rp = _run_path(setn, "hybrid_morph")
@@ -1704,13 +1799,13 @@ def cmd_resume_v2(a):
         return types.SimpleNamespace(**d)
 
     _log("=== v2 확장 검색어 생성 ===")
-    cmd_expand_gen(ns(prompt="v2", plan=False, budget=0))
+    cmd_expand_gen(ns(prompt=NONE_SOURCE, plan=False, budget=0))
     _log("=== 라우터 확인 ===")
     cmd_route_check(ns(plan=False))
     miss = [(s_, c) for s_, c in (("quality", EXPAND_FIRST_NONE), ("stability", EXPAND_FIRST_NONE),
                                   ("offtopic", EXPAND_FIRST_NONE), ("holdout", EXPAND_FIRST_NONE),
                                   ("holdout", "hybrid_morph")) if not _run_path(s_, c).exists()]
-    v2 = load_expansions_v2(a.model or _default_model())
+    v2 = load_expansions_none(a.model or _default_model())
     need_q = [q for _, q, _ in load_offtopic() + load_holdout() + load_stability() if sha1(q) not in v2]
     if miss and need_q:
         _log(f"검색 실행은 건너뜀: v2 확장 검색어가 없는 질의 {len(need_q)}개 (Gemini 한도·네트워크) → 같은 명령을 다시 실행하세요")
@@ -2182,10 +2277,11 @@ def cmd_report_order(a):
     groups = {"dev": dev_q, "무관 질문": [t for _, t, _ in off_items],
               "안정성셋": [t for _, t, _ in load_stability()]}
     v2 = new == EXPAND_FIRST_NONE
-    exp2 = load_expansions_v2(model) if v2 else {}
+    exp2 = load_expansions_none(model) if v2 else {}
+    pname = "서비스 프롬프트(generate.SYS_QUERY)" if NONE_SOURCE == "svc" else "수정 프롬프트(v2)"
     if v2:
         from collections import Counter
-        lines += ["", "### 수정 프롬프트(v2) 확장 결과 상태", "",
+        lines += ["", f"### {pname} 확장 결과 상태", "",
                   "| 질의 묶음 | 질의 수 | 정상 확장 | 일부 거부 문구 버림 | NONE | 거부 문구만 옴 (NONE처럼 보류) | 응답 이상 (원 질문만 검색) | 캐시에 없음 |",
                   "|---|---|---|---|---|---|---|---|"]
         for gname, qs in groups.items():
@@ -2211,7 +2307,7 @@ def cmd_report_order(a):
             lines.append(f"| {gname} | {len(qs)} | {len(have) - len(empty) - len(refused)} | {len(refused)} | "
                          f"{len(empty)} | {len(qs) - len(have)} |")
     lines += ["", "확장 검색어는 두 순서 모두 같은 캐시(expand-gen)에서 가져와, 순서 차이만 비교한다 (Gemini 출력의 무작위성 제거)."
-              if not v2 else "현재 순서는 기존 프롬프트(v1), 이 구성은 수정 프롬프트(v2)로 만든 확장 검색어를 쓴다 → 프롬프트와 NONE 규칙의 효과가 함께 들어 있다."]
+              if not v2 else f"현재 순서는 예전 프롬프트(v1), 이 구성은 {pname}로 만든 확장 검색어를 쓴다 → 프롬프트와 NONE 규칙의 효과가 함께 들어 있다."]
 
     # 확장으로 통과하게 된 무관 질문
     flipped = [k for k in o_new["gate"] if kinds[k] and o_cur["gate"][k]["insufficient"] and not o_new["gate"][k]["insufficient"]]
@@ -2242,7 +2338,7 @@ def cmd_report_order(a):
         hd = _read_json(HOLDOUT_PATH)
         hit = {f"h:{x['id']}": x for x in hd["items"]}
         h_cur, h_new = _read_json(_run_path("holdout", "hybrid_morph")), _read_json(_run_path("holdout", new))
-        lock, cur_hash = hd.get("prompt_sha1", ""), sha1(SYS_QUERY_V2)
+        lock, cur_hash = hd.get("prompt_sha1", ""), sha1(_none_prompt_text())
         used = {exp2[sha1(x["text"])].get("prompt") for x in hd["items"] if sha1(x["text"]) in exp2} - {None}
         locked_ok = lock[:12] == cur_hash[:12] and used <= {cur_hash[:12]}
         lines += ["", f"### 확인용 세트 (holdout {len(hit)}개) — 기존 {len(off_items)}개와 따로 집계", "",
@@ -2337,6 +2433,8 @@ def main(argv=None):
     s.add_argument("--sleep", type=float, default=4); s.add_argument("--force", action="store_true")
     s.add_argument("--replay-queries", default=None,
                    help="gen_* 구성: 이 구성의 run에 저장된 Gemini 확장 검색어를 재사용 (Gemini 호출 없음)")
+    s.add_argument("--min-score", type=float, default=LEGACY_MIN_SCORE,
+                   help="보류 임계값 (기본 0.60 = 지금까지 저장된 run 과 같은 값. 서비스 generate.MIN_SCORE 와 무관)")
 
     s = sub.add_parser("judge"); common(s)
     s.add_argument("--split", choices=["dev", "test", "all"], default="dev")
@@ -2360,6 +2458,7 @@ def main(argv=None):
     s.add_argument("--fixed-from", default="gen_retrieve_morph", help="고정 청크를 가져올 구성 (기준문 top-5)")
     s.add_argument("--sweep", type=float, nargs="+", default=[0.50, 0.55, 0.58, 0.60, 0.62, 0.65])
     s.add_argument("--no-llm", action="store_true", help="점수 보류만 (Gemini 호출 없음)")
+    s.add_argument("--min-score", type=float, default=LEGACY_MIN_SCORE, help="보류 임계값 (기본 0.60)")
     s.add_argument("--exclude", default="", help="제외할 그룹 id 목록 (안정성셋은 2026-11-30 사람 검토로 정보 추가 변형을 고쳐서 기본은 제외 없음)")
     s.add_argument("--sleep", type=float, default=2)
 
@@ -2394,8 +2493,9 @@ def main(argv=None):
     s.add_argument("--gemini-only", type=int, default=24, help="Gemini 구성에서만 나온 청크 수 (n의 절반 이상)")
 
     s = sub.add_parser("expand-gen"); common(s)
-    s.add_argument("--prompt", choices=["v1", "v2"], default="v1",
-                   help="v1: 현재 서비스 프롬프트, v2: 의학 질문이 아니면 NONE 을 답하는 수정안 (평가 전용, 별도 캐시)")
+    s.add_argument("--prompt", choices=["v1", "svc", "v2"], default="v1",
+                   help="v1: 예전 서비스 프롬프트(JSON, 기존 캐시), svc: 지금 서비스 generate.SYS_QUERY(NONE 규칙 포함) + 서비스 파서, "
+                        "v2: 평가 전용 수정안 SYS_QUERY_V2. svc·v2 는 각각 별도 캐시")
     s.add_argument("--plan", action="store_true", help="필요한 Gemini 호출 수만 세고 종료")
     s.add_argument("--budget", type=int, default=0, help="Gemini 호출 예산 (0 = 제한 없음)")
     s.add_argument("--sleep", type=float, default=4)
