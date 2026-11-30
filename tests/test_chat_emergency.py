@@ -389,6 +389,19 @@ class DoseFlow(ChatBase):
         self.assertTrue(self.answer.call_args.kwargs.get("emergency"))
 
 
+class TakenWithMentalFlow(ChatBase):
+    def test_gemini_adds_1_ja_sends_both_notices_and_no_general_answer(self):
+        self.set_normal_pipeline()
+        with mock.patch.object(em, "gemini_classify", lambda t: ["1-다-2", "1-자"]):
+            d = self.post("수면제를 한꺼번에 먹었어요")
+        e = d["emergency"]
+        self.assertIn("1-다-2", e["items"])
+        self.assertEqual([n["type"] for n in e["notices"]], ["E1", "E1_MENTAL"])  # E1 안내가 먼저
+        self.assertEqual(d["answer"], em.NOTICE_E1 + app_mod.NOTICE_SEP + em.NOTICE_E1_MENTAL)
+        self.assertEqual(d["hospital"]["department"], "응급의학과")
+        self.answer.assert_not_called()
+
+
 class NoticeInAnswerSwitch(ChatBase):
     def test_off_keeps_notice_only_in_field(self):
         self.set_normal_pipeline()
