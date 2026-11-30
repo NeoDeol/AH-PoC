@@ -178,6 +178,22 @@ def load_split(split, qa_dir):
     return [(k, query_of(qa[k]), qa[k]) for k in keys]
 
 
+def load_offtopic():
+    """무관 질문 세트 → [(f"o:<id>", text, kind)]  kind = nonmed(비의학) | near(의학 유사)"""
+    return [(f"o:{x['id']}", x["text"], x["kind"]) for x in _read_json(EVAL_DIR / "offtopic_set.json")["items"]]
+
+
+def load_set(name, qa_dir):
+    """run/report 가 쓰는 평가셋: quality(300문항) | stability(구어체 40그룹) | offtopic(무관 질문 40개)"""
+    if name == "quality":
+        return load_split("all", qa_dir)
+    if name == "stability":
+        return load_stability()
+    if name == "offtopic":
+        return load_offtopic()
+    raise ValueError(f"알 수 없는 평가셋: {name}")
+
+
 def load_stability():
     st = _read_json(STABILITY_PATH)
     if st is None:
@@ -410,11 +426,10 @@ def cmd_run(a):
         exp_all = load_expansions(_default_model())
         miss = set()
         for s in sets:
+            its = load_set(s, a.qa_dir)
             if s == "quality":
                 dev = set(_read_json(QUESTIONS_PATH)["dev"])
-                its = [it for it in load_split("all", a.qa_dir) if it[0] in dev]
-            else:
-                its = load_stability()
+                its = [it for it in its if it[0] in dev]
             miss |= {q for _, q, _ in its if sha1(q) not in exp_all}
         if miss:
             raise ValueError(f"{EXPAND_FIRST}: 확장 검색어가 없는 질의 {len(miss)}개 → "
@@ -433,7 +448,18 @@ def cmd_run(a):
     # --replay-queries CFG: Gemini 확장 검색어를 다시 만들지 않고 CFG run에 저장된 것을 그대로 쓴다
     # (구성 간 차이에서 확장 표현의 무작위성을 빼고, Gemini 호출도 하지 않음)
     replay = {}
-    if a.replay_queries:
+    if a.replay_queries == "expansions":   # 확장 검색어 캐시(expand-gen) 기준으로 재생: 질의 텍스트로 찾으므로 평가셋이 바뀌어도 안전
+        exp_r = load_expansions(gen.MODEL if gen else _default_model())
+        for s in sets:
+            its = load_set(s, a.qa_dir)
+            if s == "quality":
+                dev = set(_read_json(QUESTIONS_PATH)["dev"])
+                its = [it for it in its if it[0] in dev]
+            absent = [q for _, q, _ in its if sha1(q) not in exp_r]
+            if absent:
+                raise ValueError(f"[{s}] 확장 검색어 캐시에 없는 질의 {len(absent)}개 → `expand-gen` 먼저")
+            replay[s] = {k: exp_r[sha1(q)] for k, q, _ in its}
+    elif a.replay_queries:
         for s in sets:
             replay[s] = _read_json(_run_path(s, a.replay_queries))["queries_used"]
     orig_expand = gen.expand_query if gen else None
@@ -446,7 +472,7 @@ def cmd_run(a):
             ce = CrossEncoder(RERANKER, max_length=512, device="cpu")
 
     min_score = generate.MIN_SCORE
-    set_items = {s: (load_split("all", a.qa_dir) if s == "quality" else load_stability()) for s in sets}
+    set_items = {s: load_set(s, a.qa_dir) for s in sets}
     dev_keys = set(_read_json(QUESTIONS_PATH)["dev"]) if "quality" in sets else set()
     for set_name, cfg in jobs:
         kwargs = CONFIGS[cfg][0]
@@ -750,7 +776,7 @@ def report_quality(a):
     env = runs[names[0]]["env"]
     lines += ["", f"측정 환경: {env}  — 지연·RAM은 이 환경 기준 (Colab T4 수치는 별도 측정)", ""]
     lines += agreement_report_lines()
-    return "\n".join(lines), {"per_query": per, "configs": names}
+    return "\n".join(lines), {"per_query": per, "configs": names, "unjudged": unjudged}
 
 
 def _rbo(a, b, p=0.9, depth=K_EVAL):
@@ -818,57 +844,37 @@ def cmd_gate_diag(a):
     actual_cfgs = a.configs.split(",")
     runs = load_runs("stability", sorted(set(actual_cfgs + [a.fixed_from])))
     search.load(a.data_dir, use_bm25=False)
-    gen = setup_gemini(a.model)
-    model = gen.MODEL
-    thr = gen.MIN_SCORE
-    no_llm = a.no_llm
+    import generate
 
-    cache_path = _gate_llm_path(model)
-    cache = {}
-    if cache_path.exists():
-        with open(cache_path, encoding="utf-8") as f:
-            for line in f:
-                d = json.loads(line)
-                cache[(d["qh"], d["fh"], d["rep"])] = d["insufficient"]
+    model = a.model or _default_model()
+    thr = generate.MIN_SCORE
+    no_llm = a.no_llm
+    cache = _gate_llm_cache(model)   # Gemini 호출은 gate-llm 이 하고 여기서는 공용 캐시만 읽는다 (없으면 '대기')
 
     groups = []
-    n_calls = 0
-    with open(cache_path, "a", encoding="utf-8") as fout:
-        for g in st["groups"]:
-            nv = 1 + len(g["variants"])
-            keys = [f"s{g['gid']}:{vi}" for vi in range(nv)]
-            texts = [g["base"]] + g["variants"]
-            fixed_ids = [x["id"] for x in runs[a.fixed_from]["results"][keys[0]][:K_MAIN]]
-            V = np.stack([search._index.reconstruct(i) for i in fixed_ids])
-            chunks = [{"text": search._texts[i], "src": search._meta["src"][i]} for i in fixed_ids]
-            fh = sha1("|".join(sha1(c["text"]) for c in chunks))
-            prompt_ctx = gen._format_chunks(chunks)
-            fixed_top, llm, llm_rep = [], [], None
-            for vi, q in enumerate(texts):
-                qv = search._encode(q)[0]
-                fixed_top.append(round(float((V @ qv).max()), 4))
-                if no_llm:
-                    continue
-                for rep in ((0, 1) if vi == 0 else (0,)):
-                    ck = (sha1(q), fh, rep)
-                    if ck not in cache:
-                        text = gen._call(f"[자료]\n{prompt_ctx}\n\n[질문]\n{q}", gen.SYS_RAG)
-                        ins = gen.INSUFFICIENT.rstrip(".") in text
-                        cache[ck] = ins
-                        fout.write(json.dumps({"qh": ck[0], "fh": fh, "rep": rep, "insufficient": ins,
-                                               "gid": g["gid"], "vi": vi, "answer": text},
-                                              ensure_ascii=False) + "\n")
-                        fout.flush()
-                        n_calls += 1
-                        time.sleep(a.sleep)
-                    if rep == 0:
-                        llm.append(cache[ck])
-                    else:
-                        llm_rep = cache[ck]
-            actual = {c: [runs[c]["gate"][k]["top"] for k in keys] for c in actual_cfgs}
-            groups.append({"gid": g["gid"], "texts": texts, "fixed_top": fixed_top, "actual_top": actual,
-                           "llm": llm, "llm_rep": llm_rep})
-        _log(f"Gemini 호출 {n_calls}회 (나머지는 캐시)")
+    for g in st["groups"]:
+        nv = 1 + len(g["variants"])
+        keys = [f"s{g['gid']}:{vi}" for vi in range(nv)]
+        texts = [g["base"]] + g["variants"]
+        fixed_ids = [x["id"] for x in runs[a.fixed_from]["results"][keys[0]][:K_MAIN]]
+        V = np.stack([search._index.reconstruct(i) for i in fixed_ids])
+        fh = _chunk_set_hash([search._texts[i] for i in fixed_ids])
+        fixed_top, llm, llm_rep = [], [], None
+        for vi, q in enumerate(texts):
+            qv = search._encode(q)[0]
+            fixed_top.append(round(float((V @ qv).max()), 4))
+            if no_llm:
+                continue
+            llm.append(cache.get((sha1(q), fh, 0)))
+            if vi == 0:
+                llm_rep = cache.get((sha1(q), fh, 1))
+        actual = {c: [runs[c]["gate"][k]["top"] for k in keys] for c in actual_cfgs}
+        pending = (not no_llm) and (any(x is None for x in llm) or llm_rep is None)
+        groups.append({"gid": g["gid"], "texts": texts, "fixed_top": fixed_top, "actual_top": actual,
+                       "llm": llm, "llm_rep": llm_rep, "pending": pending})
+    llm_groups = [gr for gr in groups if not gr["pending"]]
+    if not no_llm:
+        _log(f"Gemini 보류 판정: {len(llm_groups)}/{len(groups)}그룹 완료 (나머지는 gate-llm 으로 채운 뒤 다시)")
 
     def flips(vals_per_group):
         return bootstrap_ci([float(len(set(v)) > 1) for v in vals_per_group])
@@ -888,12 +894,14 @@ def cmd_gate_diag(a):
 
     excl = {str(x) for x in a.exclude.split(",") if x}
     sub = [gr for gr in groups if str(gr["gid"]) not in excl]
-    tag = f" (정보 추가 그룹 {','.join(sorted(excl, key=int))} 제외, n={len(sub)})"
+    tag = f" ({','.join(sorted(excl, key=int))}번 그룹 제외, n={len(sub)})"
     for c in actual_cfgs:
         score_row(f"실제 검색: {c}", [gr["actual_top"][c] for gr in groups])
-        score_row(f"실제 검색: {c}{tag}", [gr["actual_top"][c] for gr in sub])
+        if excl:
+            score_row(f"실제 검색: {c}{tag}", [gr["actual_top"][c] for gr in sub])
     score_row("고정 청크", [gr["fixed_top"] for gr in groups])
-    score_row(f"고정 청크{tag}", [gr["fixed_top"] for gr in sub])
+    if excl:
+        score_row(f"고정 청크{tag}", [gr["fixed_top"] for gr in sub])
 
     lines += ["", "고정 청크에서 임계값을 바꾸면 (뒤집힘 / 보류 비율):", "",
               "| MIN_SCORE | " + " | ".join(f"{t:.2f}" for t in a.sweep) + " |",
@@ -905,20 +913,24 @@ def cmd_gate_diag(a):
         cells.append(f"{f:.2f} / {r:.2f}")
     lines.append("| 고정 청크 | " + " | ".join(cells) + " |")
 
-    if not no_llm:
-        noise = [float(gr["llm"][0] != gr["llm_rep"]) for gr in groups]
-        both = [[(t < thr) or l for t, l in zip(gr["fixed_top"], gr["llm"])] for gr in groups]
-        lines += ["", "### ② Gemini 보류 — 같은 청크, 다른 표현", "",
+    if not no_llm and llm_groups:
+        noise = [float(gr["llm"][0] != gr["llm_rep"]) for gr in llm_groups]
+        both = [[(t < thr) or l for t, l in zip(gr["fixed_top"], gr["llm"])] for gr in llm_groups]
+        lines += ["", f"### ② Gemini 보류 — 같은 청크, 다른 표현 ({len(llm_groups)}/{len(groups)}그룹)", "",
                   "| 판정 | 뒤집힘 그룹 비율 | 보류 비율 |", "|---|---|---|",
-                  f"| Gemini 보류 (점수 무시, 항상 생성) | {_fmt(*flips([gr['llm'] for gr in groups]))} | "
-                  f"{np.mean([l for gr in groups for l in gr['llm']]):.2f} |",
+                  f"| Gemini 보류 (점수 무시, 항상 생성) | {_fmt(*flips([gr['llm'] for gr in llm_groups]))} | "
+                  f"{np.mean([l for gr in llm_groups for l in gr['llm']]):.2f} |",
                   f"| 서비스 판정 (점수 보류 OR Gemini 보류) | {_fmt(*flips(both))} | "
-                  f"{np.mean([x for b in both for x in b]):.2f} |",
-                  f"| Gemini 보류{tag} | {_fmt(*flips([gr['llm'] for gr in sub]))} | "
-                  f"{np.mean([l for gr in sub for l in gr['llm']]):.2f} |",
-                  "", "임계값 표는 진단용: 무관한 질문이 없어 '잘못 답하는 쪽' 비용은 보이지 않는다.",
+                  f"{np.mean([x for b in both for x in b]):.2f} |"]
+        sub_l = [gr for gr in llm_groups if str(gr["gid"]) not in excl]
+        if excl:
+            lines.append(f"| Gemini 보류{tag} | {_fmt(*flips([gr['llm'] for gr in sub_l]))} | "
+                         f"{np.mean([l for gr in sub_l for l in gr['llm']]):.2f} |")
+        lines += ["", "임계값 표는 진단용: 무관한 질문이 없어 '잘못 답하는 쪽' 비용은 보이지 않는다.",
                   "", f"③ 노이즈: 같은 입력(변형 0, 같은 청크)을 두 번 호출했을 때 Gemini 보류 판정이 다른 그룹 "
                   f"{_fmt(*bootstrap_ci(noise))}"]
+    elif not no_llm:
+        lines += ["", "### ② Gemini 보류: 아직 판정이 없음 (`gate-llm` 먼저)"]
 
     lines += ["", "### 뒤집힌 그룹 (고정 청크 기준)", "",
               "| gid | 변형별 고정 청크 max cos | Gemini 보류 | 기준문 |", "|---|---|---|---|"]
@@ -1175,7 +1187,7 @@ def cmd_gate_eval(a):
              "임계값은 dev+무관 질문의 균형 정확도 최대로 정함(안정성셋은 보지 않음). "
              "음성이 40개뿐이라 임계값·통과율은 낙관적일 수 있음.", "",
              "| 기준 | AUC (전체 음성) | AUC (의학 유사만) | 양성 보류율 ↓ | 비의학 통과율 ↓ | 의학 유사 통과율 ↓ | "
-             "구어체(안정성셋) 보류율 ↓ | 뒤집힘 ↓ | 뒤집힘 (정보 추가 그룹 제외) |",
+             "구어체(안정성셋) 보류율 ↓ | 뒤집힘 ↓ | 뒤집힘 (--exclude 그룹 뺌) |",
              "|---|---|---|---|---|---|---|---|---|"]
     near = [t for t, k in neg_q if k == "near"]
     nonmed = [t for t, k in neg_q if k == "nonmed"]
@@ -1668,6 +1680,127 @@ def cmd_export_cross(a):
     _log(f"  Gemini 판정은 {CHECK_V2_KEY} 에 따로 저장 (Claude 판정 때 보여주지 마세요)")
 
 
+# ---------------------------------------------------------------------------
+# report-order: 보류→확장(현재 서비스 순서) vs 확장→검색→보류(평가 구성) 한 표
+#   구어체(안정성셋): 보류율·뒤집힘·상위 5개 겹침 / 무관 질문 통과율(특히 의학 유사) / dev(시험형) / 확장 결과 상태
+#   현재 순서의 무관 질문 통과율 = hybrid_morph run 의 보류 판정 (원 질문 상위 5개 최고 코사인, 서비스와 같은 기준)
+# ---------------------------------------------------------------------------
+def _stab_stats(r, st):
+    jac, same, top1, flips, ins = [], [], [], [], []
+    for g in st["groups"]:
+        keys = [f"s{g['gid']}:{vi}" for vi in range(1 + len(g["variants"]))]
+        ids = [[x["h"] for x in r["results"][k][:K_MAIN]] for k in keys]
+        gates = [r["gate"][k]["insufficient"] for k in keys]
+        ins += gates
+        flips.append(float(len(set(gates)) > 1))
+        for i in range(len(keys)):
+            for j in range(i + 1, len(keys)):
+                A, B = set(ids[i]), set(ids[j])
+                jac.append(len(A & B) / len(A | B) if A | B else 1.0)
+                same.append(float(A == B))
+                top1.append(float(bool(ids[i]) and bool(ids[j]) and ids[i][0] == ids[j][0]))
+    return {"insuff": float(np.mean(ins)), "flip": bootstrap_ci(flips), "jac": bootstrap_ci(jac),
+            "same": bootstrap_ci(same), "top1": bootstrap_ci(top1)}
+
+
+def cmd_report_order(a):
+    cur, new = a.current, a.new
+    model = a.model or _default_model()
+    st = _read_json(STABILITY_PATH)
+    sr = load_runs("stability", [cur, new])
+    orr = load_runs("offtopic", ["hybrid_morph", new])
+    s_cur, s_new = _stab_stats(sr[cur], st), _stab_stats(sr[new], st)
+    f = lambda t: _fmt(*t)
+
+    off_items = load_offtopic()
+    kinds = {k: kd for k, _, kd in off_items}
+    txt = {k: t for k, t, _ in off_items}
+
+    def passrate(r, kind=None):
+        ks = [k for k in r["gate"] if kind is None or kinds[k] == kind]
+        n_pass = sum(not r["gate"][k]["insufficient"] for k in ks)
+        return n_pass, len(ks)
+
+    o_cur, o_new = orr["hybrid_morph"], orr[new]
+    P = lambda r, kd: (lambda x: f"{x[0]}/{x[1]} ({x[0] / x[1]:.0%})")(passrate(r, kd))
+
+    lines = [f"## 순서 비교: 보류 → 확장 (현재) vs 확장 → 검색 → 보류 ({new})", "",
+             f"현재 = {cur} (원 질문 최고 코사인으로 보류 판정 후 통과한 질의만 Gemini 확장), "
+             f"확장 먼저 = {new} (모든 질의를 확장하고, 원 질문+확장 검색어로 검색한 청크를 코사인순으로 합쳐 상위 5개 최고 코사인으로 판정). "
+             f"보류 임계값은 둘 다 {sr[cur]['min_score']}.", "",
+             "| 지표 | 현재 순서 | 확장 먼저 |", "|---|---|---|",
+             f"| **구어체 질문 (안정성셋 {len(st['groups'])}그룹, {len(st['groups']) * (1 + len(st['groups'][0]['variants']))}개)** | | |",
+             f"| 보류율 | {s_cur['insuff']:.1%} | {s_new['insuff']:.1%} |",
+             f"| 그룹 안에서 보류 판정이 갈린 비율 (뒤집힘) | {f(s_cur['flip'])} | {f(s_new['flip'])} |",
+             f"| 상위 5개 겹침 (Jaccard@5, 변형 쌍 평균) | {f(s_cur['jac'])} | {f(s_new['jac'])} |",
+             f"| 상위 5개 집합 동일 | {f(s_cur['same'])} | {f(s_new['same'])} |",
+             f"| 1위 일치 | {f(s_cur['top1'])} | {f(s_new['top1'])} |",
+             f"| **무관 질문 통과율 ({len(off_items)}개) — 낮을수록 좋음** | | |",
+             f"| 전체 | {P(o_cur, None)} | {P(o_new, None)} |",
+             f"| 비의학 | {P(o_cur, 'nonmed')} | {P(o_new, 'nonmed')} |",
+             f"| **의학 유사** | **{P(o_cur, 'near')}** | **{P(o_new, 'near')}** |"]
+
+    # dev (시험 문제형)
+    dev_keys = set(_read_json(QUESTIONS_PATH)["dev"])
+    qr = load_runs("quality", [cur, new])
+    dpass = {c: np.mean([not x["insufficient"] for k, x in qr[c]["gate"].items() if k in dev_keys]) for c in (cur, new)}
+    import types
+    ns = types.SimpleNamespace(split="dev", configs=f"{cur},{new}", ref=cur, qa_dir=a.qa_dir, model=model)
+    _, qd = report_quality(ns)
+    pn, pc = qd["per_query"][new]["ndcg5"], qd["per_query"][cur]["ndcg5"]
+    d = paired_ci(pn, pc)
+    lines += [f"| **dev 시험 문제형 (100문항)** | | |",
+              f"| 보류율 | {1 - dpass[cur]:.1%} | {1 - dpass[new]:.1%} |",
+              f"| nDCG@5 | {f(bootstrap_ci(pc))} | {f(bootstrap_ci(pn))} |",
+              f"| nDCG@5 차이 (확장 먼저 − 현재) | | {f(d)} |"]
+    if any(qd["unjudged"].values()):
+        lines.append(f"| ⚠ 판정 안 된 결과 | {qd['unjudged'][cur]} | {qd['unjudged'][new]} (0점 처리 → `judge` 후 다시 실행) |")
+
+    # Gemini 호출 수 (확장+답변 기준, 라우터·진료과 추천 제외)
+    def calls(r_gate, expand_all):
+        n = len(r_gate)
+        p = sum(not x["insufficient"] for x in r_gate.values()) / n
+        return (1 + p) if expand_all else 2 * p
+    lines += ["| **질문당 Gemini 호출 (확장+답변)** | | |",
+              f"| 구어체 | {calls(sr[cur]['gate'], False):.2f}회 | {calls(sr[new]['gate'], True):.2f}회 |",
+              f"| 무관 질문 | {calls(o_cur['gate'], False):.2f}회 | {calls(o_new['gate'], True):.2f}회 |",
+              f"| dev | {2 * dpass[cur]:.2f}회 | {1 + dpass[new]:.2f}회 |"]
+
+    # 확장 결과 상태 (빈 확장·원문과 같음 / 생성 실패)
+    exp = load_expansions(model)
+    dev_q = [q for k, q, _ in load_split("dev", a.qa_dir)]
+    groups = {"dev": dev_q, "무관 질문": [t for _, t, _ in off_items],
+              "안정성셋": [t for _, t, _ in load_stability()]}
+    lines += ["", "### 확장 검색어 결과 상태", "",
+              "| 질의 묶음 | 질의 수 | 확장 있음 (ko/en 추가) | 확장 비어 있음 또는 원문과 같음 | 생성 실패·거부로 캐시에 없음 |", "|---|---|---|---|---|"]
+    for gname, qs in groups.items():
+        have = [q for q in qs if sha1(q) in exp]
+        empty = [q for q in have if len(exp[sha1(q)]) <= 1]
+        lines.append(f"| {gname} | {len(qs)} | {len(have) - len(empty)} | {len(empty)} | {len(qs) - len(have)} |")
+    lines += ["", "확장 검색어는 두 순서 모두 같은 캐시(expand-gen)에서 가져와, 순서 차이만 비교한다 (Gemini 출력의 무작위성 제거)."]
+
+    # 확장으로 통과하게 된 무관 질문
+    flipped = [k for k in o_new["gate"] if kinds[k] and o_cur["gate"][k]["insufficient"] and not o_new["gate"][k]["insufficient"]]
+    both = [k for k in o_new["gate"] if not o_cur["gate"][k]["insufficient"]]
+    lines += ["", f"### 확장 때문에 새로 통과하게 된 무관 질문: {len(flipped)}개 (원래 통과 {len(both)}개)", ""]
+    if flipped or both:
+        lines += ["| 질문 | 종류 | 원 질문 점수 → 확장 후 점수 | 상태 |", "|---|---|---|---|"]
+        for k in sorted(flipped + both, key=lambda x: (x not in flipped, x)):
+            lines.append(f"| {txt[k]} | {'의학 유사' if kinds[k] == 'near' else '비의학'} | "
+                         f"{o_cur['gate'][k]['top']:.3f} → {o_new['gate'][k]['top']:.3f} | "
+                         f"{'확장으로 새로 통과' if k in flipped else '원래 통과'} |")
+    dtop = [o_new["gate"][k]["top"] - o_cur["gate"][k]["top"] for k in o_new["gate"]]
+    dtop_s = [sr[new]["gate"][k]["top"] - sr[cur]["gate"][k]["top"] for k in sr[new]["gate"]]
+    lines += ["", f"확장이 올려 주는 최고 점수(확장 먼저 − 현재) 평균: 무관 질문 {np.mean(dtop):+.3f} "
+              f"(비의학 {np.mean([x for k, x in zip(o_new['gate'], dtop) if kinds[k] == 'nonmed']):+.3f}, "
+              f"의학 유사 {np.mean([x for k, x in zip(o_new['gate'], dtop) if kinds[k] == 'near']):+.3f}), "
+              f"구어체 {np.mean(dtop_s):+.3f}"]
+    text = "\n".join(lines)
+    print(text)
+    (OUT_DIR / "report_order.md").write_text(text + "\n", encoding="utf-8")
+    _log(f"저장: {OUT_DIR / 'report_order.md'}")
+
+
 def cmd_export_csv(a):
     items = {k: rec for k, _, rec in load_split(a.split, a.qa_dir)}
     model = a.model or _default_model()
@@ -1748,15 +1881,19 @@ def main(argv=None):
     s.add_argument("--fixed-from", default="gen_retrieve_morph", help="고정 청크를 가져올 구성 (기준문 top-5)")
     s.add_argument("--sweep", type=float, nargs="+", default=[0.50, 0.55, 0.58, 0.60, 0.62, 0.65])
     s.add_argument("--no-llm", action="store_true", help="점수 보류만 (Gemini 호출 없음)")
-    s.add_argument("--exclude", default="12,23,31,39", help="변형이 정보를 덧붙인 그룹 (별도 행으로 제외 집계)")
+    s.add_argument("--exclude", default="", help="제외할 그룹 id 목록 (안정성셋은 2026-11-30 사람 검토로 정보 추가 변형을 고쳐서 기본은 제외 없음)")
     s.add_argument("--sleep", type=float, default=2)
 
     s = sub.add_parser("gate-eval"); common(s)
     s.add_argument("--data-dir", required=True)
     s.add_argument("--rr-max-len", type=int, default=512)
-    s.add_argument("--exclude", default="12,23,31,39")
+    s.add_argument("--exclude", default="")
     s.add_argument("--no-llm", action="store_true", help="확장 검색어 생성(Gemini)을 건너뜀. 2단계 판정은 항상 공용 캐시만 읽음")
     s.add_argument("--sleep", type=float, default=2)
+
+    s = sub.add_parser("report-order"); common(s)
+    s.add_argument("--current", default="gen_retrieve_morph")
+    s.add_argument("--new", default=EXPAND_FIRST)
 
     s = sub.add_parser("judge-agreement"); common(s, qa=False, model=False)
 
@@ -1783,7 +1920,8 @@ def main(argv=None):
     {"sample": cmd_sample, "stability-gen": cmd_stability_gen, "run": cmd_run, "judge": cmd_judge,
      "report": cmd_report, "export-csv": cmd_export_csv, "gate-diag": cmd_gate_diag,
      "gate-eval": cmd_gate_eval, "expand-gen": cmd_expand_gen, "gate-llm": cmd_gate_llm,
-     "judge-agreement": cmd_judge_agreement, "mark-gold": cmd_mark_gold, "export-cross": cmd_export_cross}[a.cmd](a)
+     "judge-agreement": cmd_judge_agreement, "mark-gold": cmd_mark_gold, "export-cross": cmd_export_cross,
+     "report-order": cmd_report_order}[a.cmd](a)
 
 
 if __name__ == "__main__":
