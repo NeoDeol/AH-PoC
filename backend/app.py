@@ -234,11 +234,19 @@ def _client_key(req: ChatRequest, request: Request):
     return f"ip:{ip or 'unknown'}"
 
 
+def _sweep_expired(store, now):
+    """만료된 항목을 모두 지운다 (호출하는 쪽이 해당 저장소의 락을 잡고 있어야 한다).
+    같은 키를 다시 쓰지 않는 세션의 원문이 메모리에 계속 남지 않게 한다."""
+    for k in [k for k, v in store.items() if now - (v["at"] if isinstance(v, dict) else v) > HISTORY_TTL]:
+        del store[k]
+
+
 def _history_for(key):
     now = time.monotonic()
     with _hist_lock:
+        _sweep_expired(_histories, now)
         entry = _histories.get(key)
-        if entry is None or now - entry["at"] > HISTORY_TTL:
+        if entry is None:
             return []
         return list(entry["turns"])
 
@@ -246,8 +254,9 @@ def _history_for(key):
 def _remember(key, user_text, assistant_text=None):
     now = time.monotonic()
     with _hist_lock:
+        _sweep_expired(_histories, now)
         entry = _histories.get(key)
-        if entry is None or now - entry["at"] > HISTORY_TTL:
+        if entry is None:
             entry = {"turns": deque(maxlen=HISTORY_KEEP), "at": now}
             _histories[key] = entry
         entry["turns"].append({"role": "user", "content": user_text})
@@ -267,21 +276,17 @@ _mental_lock = threading.Lock()
 
 
 def _mental_recent(key):
-    """이 세션에서 HISTORY_TTL 안에 E1_MENTAL 판정이 있었는가 (만료된 표시는 지운다)."""
+    """이 세션에서 HISTORY_TTL 안에 E1_MENTAL 판정이 있었는가 (만료된 표시는 모두 지운다)."""
     now = time.monotonic()
     with _mental_lock:
-        at = _mental_at.get(key)
-        if at is None:
-            return False
-        if now - at > HISTORY_TTL:
-            del _mental_at[key]
-            return False
-        return True
+        _sweep_expired(_mental_at, now)
+        return key in _mental_at
 
 
 def _mark_mental(key):
     now = time.monotonic()
     with _mental_lock:
+        _sweep_expired(_mental_at, now)
         _mental_at[key] = now
         if len(_mental_at) > HISTORY_MAX_CLIENTS:
             for k in sorted(_mental_at, key=_mental_at.get)[: len(_mental_at) - HISTORY_MAX_CLIENTS]:
