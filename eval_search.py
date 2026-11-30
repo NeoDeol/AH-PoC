@@ -1797,6 +1797,15 @@ def cmd_export_cross(a):
 #   구어체(안정성셋): 보류율·뒤집힘·상위 5개 겹침 / 무관 질문 통과율(특히 의학 유사) / dev(시험형) / 확장 결과 상태
 #   현재 순서의 무관 질문 통과율 = hybrid_morph run 의 보류 판정 (원 질문 상위 5개 최고 코사인, 서비스와 같은 기준)
 # ---------------------------------------------------------------------------
+_REFUSAL = re.compile(r"의학적이지 않|건강 관련 질문이 아|건강과 관련|의학과 관련|생성할 수 없|검색어를 (?:생성|만들)|관련이 없|"
+                      r"not (?:a )?(?:medical|health)|non-?medical|cannot generate|unable to|not related|no (?:medical|health)", re.I)
+
+
+def is_refusal_expansion(qs):
+    """확장 결과가 검색어가 아니라 '의학 질문이 아니라 만들 수 없음' 같은 거부 문구인지 (Gemini 가 빈 값 대신 문구로 답함)"""
+    return any(_REFUSAL.search(x) for x in qs[1:])
+
+
 def _stab_stats(r, st):
     jac, same, top1, flips, ins = [], [], [], [], []
     for g in st["groups"]:
@@ -1886,11 +1895,14 @@ def cmd_report_order(a):
     groups = {"dev": dev_q, "무관 질문": [t for _, t, _ in off_items],
               "안정성셋": [t for _, t, _ in load_stability()]}
     lines += ["", "### 확장 검색어 결과 상태", "",
-              "| 질의 묶음 | 질의 수 | 확장 있음 (ko/en 추가) | 확장 비어 있음 또는 원문과 같음 | 생성 실패·거부로 캐시에 없음 |", "|---|---|---|---|---|"]
+              "| 질의 묶음 | 질의 수 | 정상 확장 | 거부 문구가 확장으로 옴 | 확장 비어 있음·원문과 같음 | 생성 실패로 캐시에 없음 |",
+              "|---|---|---|---|---|---|"]
     for gname, qs in groups.items():
         have = [q for q in qs if sha1(q) in exp]
         empty = [q for q in have if len(exp[sha1(q)]) <= 1]
-        lines.append(f"| {gname} | {len(qs)} | {len(have) - len(empty)} | {len(empty)} | {len(qs) - len(have)} |")
+        refused = [q for q in have if q not in empty and is_refusal_expansion(exp[sha1(q)])]
+        lines.append(f"| {gname} | {len(qs)} | {len(have) - len(empty) - len(refused)} | {len(refused)} | "
+                     f"{len(empty)} | {len(qs) - len(have)} |")
     lines += ["", "확장 검색어는 두 순서 모두 같은 캐시(expand-gen)에서 가져와, 순서 차이만 비교한다 (Gemini 출력의 무작위성 제거)."]
 
     # 확장으로 통과하게 된 무관 질문
@@ -1898,11 +1910,13 @@ def cmd_report_order(a):
     both = [k for k in o_new["gate"] if not o_cur["gate"][k]["insufficient"]]
     lines += ["", f"### 확장 때문에 새로 통과하게 된 무관 질문: {len(flipped)}개 (원래 통과 {len(both)}개)", ""]
     if flipped or both:
-        lines += ["| 질문 | 종류 | 원 질문 점수 → 확장 후 점수 | 상태 |", "|---|---|---|---|"]
+        lines += ["| 질문 | 종류 | 원 질문 점수 → 확장 후 점수 | 상태 | 확장 검색어 (ko / en) |", "|---|---|---|---|---|"]
         for k in sorted(flipped + both, key=lambda x: (x not in flipped, x)):
+            ex = exp.get(sha1(txt[k]), [txt[k]])[1:]
+            flag = " ⚠거부 문구" if is_refusal_expansion(exp.get(sha1(txt[k]), [txt[k]])) else ""
             lines.append(f"| {txt[k]} | {'의학 유사' if kinds[k] == 'near' else '비의학'} | "
                          f"{o_cur['gate'][k]['top']:.3f} → {o_new['gate'][k]['top']:.3f} | "
-                         f"{'확장으로 새로 통과' if k in flipped else '원래 통과'} |")
+                         f"{'확장으로 새로 통과' if k in flipped else '원래 통과'} | {' / '.join(ex)}{flag} |")
     dtop = [o_new["gate"][k]["top"] - o_cur["gate"][k]["top"] for k in o_new["gate"]]
     dtop_s = [sr[new]["gate"][k]["top"] - sr[cur]["gate"][k]["top"] for k in sr[new]["gate"]]
     lines += ["", f"확장이 올려 주는 최고 점수(확장 먼저 − 현재) 평균: 무관 질문 {np.mean(dtop):+.3f} "
