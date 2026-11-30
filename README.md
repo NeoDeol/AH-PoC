@@ -23,9 +23,33 @@
 | `search.py` | A. 하이브리드 검색 (BGE-M3 dense + BM25, RRF) |
 | `generate.py` | B. Gemini 답변 생성, 객관식 평가 |
 | `compare.py` | dense vs hybrid 검색 비교 (Colab에서 실행) |
-| `backend/` | 서버 app.py(A), 진료과·병원 추천(D), 근거 유형 evidence.py(C) |
+| `backend/` | 서버 app.py(A), 응급 판정 emergency.py, 진료과·병원 추천(D), 근거 유형 evidence.py(C) |
 | `frontend/` | React 챗봇 화면 |
+| `docs/emergency_criteria_v1.md` | 응급 판정 기준(등급·항목 ID·표현·안내 문구·확인용 질문) |
+| `tests/` | 응급 판정 테스트 (`python -m unittest tests.test_emergency tests.test_chat_emergency`) |
+| `scripts/eval_emergency_live.py` | 응급 판정을 실제 Gemini로 확인하는 Colab용 스크립트 |
 | `colab_backend.ipynb` | Colab에서 백엔드를 띄우는 노트북 |
+
+## 응급 판정
+
+`/api/chat`은 질문을 받으면 의도 분류보다 먼저 응급 여부를 판정합니다. 기준과 안내 문구는 [docs/emergency_criteria_v1.md](docs/emergency_criteria_v1.md)를 따릅니다.
+
+- **등급**: E1(별표 1 제1호), E1-정신(자살·자해 등, 위기 안내만 표시), E2(제2호에 준하는 증상), 해당 없음. 자살·자해 정보 질문은 일반 답변 뒤에 상담 번호 안내(MENTAL_INFO)를 붙입니다.
+- **판정**: 키워드 사전과 Gemini 분류를 합칩니다(둘 중 하나라도 해당하면 적용). Gemini가 실패하거나 제한 시간을 넘으면 키워드 결과만 씁니다.
+- **응답 필드**: 기존 필드에 `emergency`가 추가됩니다. 안내할 것이 없으면 `null`입니다.
+  ```json
+  {"level": "E1", "flags": ["E1"], "items": ["1-나-2"], "notices": [{"type": "E1", "text": "..."}]}
+  ```
+- **개인정보**: 입력 원문은 디스크·로그에 남기지 않습니다. 로그에는 등급·항목 ID·판정 경로만 남고, 후속 질문용 대화는 메모리에 30분만 보관합니다. E1-정신 턴의 원문은 대화 기록에도 남기지 않습니다(마지막 판정 시각만 보관).
+- **설정(환경변수, 선택)**
+
+| 이름 | 기본값 | 설명 |
+|---|---|---|
+| `EMERGENCY_GEMINI_TIMEOUT` | `4` | Gemini 분류 최대 대기(초). 넘으면 키워드 결과만 사용 |
+| `EMERGENCY_NOTICE_IN_ANSWER` | `1` | `1`이면 안내 문구를 `answer` 본문에도 붙임. 프론트가 `emergency` 필드를 직접 표시하게 되면 `0`으로 끔 |
+
+- **테스트**: 저장소 루트에서 `python -m unittest tests.test_emergency tests.test_chat_emergency` (Gemini 호출 없음).
+- **실서버(Gemini) 확인**: Colab에서 `python scripts/eval_emergency_live.py` (사용법은 파일 상단 설명). 무료 등급은 모델당 하루 요청 수 제한이 있어 한 번에 Gemini를 약 65회 호출합니다.
 
 ## 준비물
 
@@ -51,6 +75,7 @@ KAKAO_REST_API_KEY=   ← 팀 채팅으로 개인 전달받기
 - `NMC_API_KEY`, `KAKAO_REST_API_KEY`는 **저장소·공유 Drive 폴더에 올리지 마세요.** 팀 채팅으로 개인에게만 전달합니다.
 - `.env`는 `.gitignore`에 들어 있어 커밋되지 않습니다. 그래도 `git add -f`로 강제로 올리지 마세요.
 - 이 `.env`는 아래 백엔드 6번 셀에서 업로드할 때 씁니다.
+- 무료 등급 Gemini 키는 모델당 하루 요청 수 제한(예: 500회)이 있습니다. 같은 키를 여러 명이 쓰면 금방 소진되어 `429 RESOURCE_EXHAUSTED`가 납니다.
 
 ## 1. 백엔드 실행 (Colab)
 
@@ -116,6 +141,7 @@ KAKAO_REST_API_KEY=   ← 팀 채팅으로 개인 전달받기
 | 10번 셀에 `search_kind`가 `'fake'` 경고 | 가짜 검색으로 답하는 중입니다. **7번 셀(init)을 다시 실행**한 뒤 10번 셀로 확인합니다 |
 | Colab 세션이 끊겼다 / 터널 주소가 바뀌었다 | 터널만 끊겼다면 **9번 셀부터** 다시 실행합니다. 세션(런타임)이 초기화됐다면 처음부터 모두 실행합니다. 어느 쪽이든 새 주소를 `frontend/.env.local`에 넣고 `npm run dev`를 재시작합니다 |
 | 병원 추천이 "가져오지 못했습니다"(502) | `NMC_API_KEY`, `KAKAO_REST_API_KEY`가 올바른지 확인합니다 (카카오 앱의 로컬 API 사용 설정 포함). 자세한 원인은 Colab 로그에 나옵니다 |
+| Gemini 호출이 `429 RESOURCE_EXHAUSTED` | 하루 요청 한도(`PerDay`) 초과이면 다음 날(한국 시간 오후 5시경)까지 풀리지 않습니다. 응급 판정은 이때 키워드 결과만으로 동작합니다. 분당 한도(`PerMinute`)면 잠시 뒤 다시 시도합니다 |
 | 6번 셀에서 "키가 비어 있습니다" 경고 | 업로드한 `.env`에 해당 키가 없거나 비어 있습니다. `.env.example` 형식(`이름=값`, 한 줄씩)인지 확인합니다 |
 
 ## 로컬 백엔드 (검색 없이 진료과·병원 추천만)
