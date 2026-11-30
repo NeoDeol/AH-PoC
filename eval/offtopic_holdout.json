@@ -1,7 +1,7 @@
 {
  "note": "수정 확장 프롬프트(SYS_QUERY_V2) 확인용 세트. label=none: 의학·건강 질문이 아니라 NONE/보류여야 함, label=health: 일상어 건강 질문이라 NONE이면 안 됨. 이 세트를 보고 프롬프트를 고치지 않는다 (prompt_sha1 로 잠금). 기존 offtopic_set.json(40개)과 따로 집계.",
  "created": "2026-11-30",
- "prompt_sha1": "5b8781e97cf45bdccb7b80a9195aa6377a5f49bb",
+ "prompt_sha1": "007cbb5995e18d61a0dad823eaa8721bdcd84b34",
  "items": [
   {
    "id": "h01",
@@ -158,5 +158,11 @@
    "label": "health",
    "text": "감기약이랑 진통제 같이 먹어도 돼요?"
   }
- ]
+ ],
+ "previous_lock": {
+  "prompt_sha1": "5b8781e97cf45bdccb7b80a9195aa6377a5f49bb",
+  "source": "SYS_QUERY_V2 (평가 전용 수정안)"
+ },
+ "prompt_source": "svc",
+ "relocked": "2026-11-30 20:21 서비스 generate.SYS_QUERY(main ded3370)로 재잠금. 재잠금 시점까지 어떤 프롬프트로도 이 세트를 돌려 본 적 없음 (Gemini 호출·run 결과 없음)"
 }
