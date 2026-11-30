@@ -22,7 +22,15 @@ AH-PoC  B. 생성 모듈
                       out_path="/content/drive/MyDrive/AH-PoC/eval_b.jsonl")
 
 반환 형식 (계획서 §6):
-    answer() → {"answer", "sources", "insufficient", "top_score", "queries"}
+    answer() → {"answer", "sources", "insufficient", "reason", "top_score", "queries"}
+    - reason : 보류 이유. None(답변함) | "not_answerable"(문헌으로 답할 수 없는 질문, 확장 NONE)
+               | "low_score"(검색 점수가 MIN_SCORE 미만) | "no_evidence"(Gemini가 근거 부족 판단)
+
+검색 흐름 (2026-11-30, A 평가 구성 hybrid_morph + Gemini 확장 반영):
+    질문 → 검색어 확장(Gemini) ─ NONE → 보류 "not_answerable"
+                             └ 원 질문 + ko + en 으로 검색 → 합친 상위 k개의 최고 코사인
+                               < MIN_SCORE → 보류 "low_score" (하드 보류: 아주 낮을 때만)
+                               ≥ MIN_SCORE → 답변 프롬프트에서 Gemini가 근거 부족이면 보류 "no_evidence"
     - sources: search() 결과 청크에 번호 "num"(1부터)과 "cited"(답변에서 인용됐는지)를 붙인 것
                C 역할이 이 청크로 evidence_type()을 계산하고 화면에 표시한다
 """
@@ -38,14 +46,27 @@ import time
 # ---------------------------------------------------------------------------
 MODEL = "gemini-3.5-flash-lite"
 K = 5
-MIN_SCORE = 0.60  # 상위 k개 중 최고 코사인 점수가 이보다 낮으면 답변 보류
-# (2026-11-28 보정: 의학 질문 0.64~0.73, 무관한 질문 0.45~0.54)
+MIN_SCORE = 0.50  # 하드 보류: 확장 검색어까지 합친 상위 k개의 최고 코사인이 이보다 낮으면 답변 보류
+# (2026-11-30 잠정값. 예전 0.60은 점수 분포 한가운데라 표현만 바꿔도 보류 판정이 약 48% 뒤집혔다.
+#  아주 낮은 경우만 여기서 거르고, 나머지는 답변 프롬프트(SYS_RAG 규칙 3)에서 Gemini가 판단한다.
+#  A의 보류 진단(gate-diag) 결과를 보고 확정할 것)
 TIMEOUT_MS = int(
     os.environ.get("GEMINI_TIMEOUT_MS", "30000")
 )  # Gemini 호출 1회 제한 시간 (계획서 30초)
 SLEEP = 4  # 평가 시 호출 간격(초). 무료 한도(분당 호출 수)에 걸리면 늘린다
 INSUFFICIENT = "제공된 자료에서 확인할 수 없습니다."
 EXPAND_QUERY = True  # answer()에서 질문을 한국어·영어 검색어로 바꿔 함께 검색 (원천 문서 66%가 영문)
+# False이거나 확장 호출이 실패(무료 한도 초과 등)하면 원 질문으로만 검색한다 (dev nDCG@5 0.62 → 0.39)
+
+# 보류 응답 문구 (종류별)
+MSG_NOT_ANSWERABLE = (  # A. 의료 관련이지만 문헌으로 답할 수 없음 (확장 NONE)
+    "진료비·예약·보험 같은 내용은 의학 문헌으로 답할 수 없어요. "
+    "병원이나 보험사에 직접 문의하시는 것이 정확합니다."
+)
+MSG_NO_EVIDENCE = (  # B. 의학 질문인데 근거 부족 (점수 또는 Gemini 판단)
+    "관련 의학 문헌을 충분히 찾지 못해 답변을 드리기 어렵습니다. "
+    "증상이 계속되면 진료를 받아 보세요."
+)
 
 SYS_RAG = f"""당신은 일반인에게 의학 정보를 설명하는 도우미입니다.
 규칙:
@@ -66,11 +87,32 @@ SYS_LLM = """당신은 일반인에게 의학 정보를 설명하는 도우미�
 진단을 내리거나 약 용량을 처방하지 않고, 필요하면 진료를 권합니다.
 5문장 이내로 쉽게 답합니다."""
 
-SYS_QUERY = """사용자의 건강 질문을 의학 문서 검색용 검색어로 바꿉니다.
-- ko: 핵심 의학 용어 위주의 한국어 검색어 (구어체는 의학 용어로. 예: "열이나" → "발열")
-- en: 같은 내용의 영어 검색어
-- 질문에 없는 병명을 추측해서 넣지 않습니다.
-JSON으로만 답합니다: {"ko": "...", "en": "..."}"""
+EXPAND_NONE = "NONE"  # 확장 프롬프트가 '문헌으로 답할 수 없는 질문'일 때 내는 값
+SYS_QUERY = """사용자의 건강 질문을 의학 문헌 검색용 검색어로 바꿉니다.
+
+출력 형식 (다른 말 없이 아래 두 줄만):
+ko: 핵심 의학 용어 위주의 한국어 검색어
+en: 같은 내용의 영어 검색어
+
+규칙:
+1. 구어체는 의학 용어로 바꿉니다. (예: "열이 나요" → "발열", "머리가 아프고 어지러워요" → "두통 어지럼증")
+2. 질문에 없는 병명을 추측해서 넣지 않습니다.
+3. 아래처럼 의학 문헌으로 답할 수 없는 질문이면 검색어를 만들지 말고 정확히 NONE 한 단어만 출력합니다.
+   - 병원·의사 추천, 예약, 대기 시간
+   - 진료비, 수술·시술 비용, 보험 가입·청구
+   - 반려동물(개, 고양이 등)의 건강
+   - 의학·건강과 무관한 질문
+4. 사람의 증상·질병·약·검사·치료에 관한 질문이면 짧거나 구어체여도 반드시 검색어를 만듭니다."""
+
+# 확장 결과가 검색어가 아니라 거부·설명 문구인 경우를 걸러 낸다 (이런 문구가 검색어로 쓰이면 검색이 망가진다)
+_REFUSAL = re.compile(
+    r"죄송|할 수 없|드릴 수 없|어렵습니다|없습니다|않습니다|입니다\.?$|해 주세요|하세요"
+    r"|\bNONE\b|\bN/A\b|\bsorry\b|\bI (cannot|can't|am unable|am not able)\b|\bI'm (unable|not able|sorry)\b"
+    r"|\bas an ai\b|not (a )?medical (question|query)",
+    # ("cannot sleep" 같은 정상 영어 검색어는 거르지 않도록 1인칭 거부 표현만 잡는다)
+    re.IGNORECASE,
+)
+_EXPAND_MAX_CHARS = 200  # 검색어가 이보다 길면 설명문으로 보고 버린다
 
 MSG_OFF_TOPIC = "저는 의학·건강 관련 질문만 도와드릴 수 있어요. 증상이나 질병, 치료에 대해 물어봐 주세요."
 MSG_SMALLTALK = "안녕하세요! 궁금한 증상이나 질병, 건강 정보에 대해 물어봐 주세요."
@@ -236,43 +278,86 @@ def _format_chunks(chunks, max_chars=1500):
 # ---------------------------------------------------------------------------
 # 검색어 확장: 질문 → 한국어 의학 용어 검색어 + 영어 검색어
 # ---------------------------------------------------------------------------
-def expand_query(question):
-    """→ [원 질문, ko, en] (중복·빈 값 제외). 실패하면 [원 질문]만 (답변은 계속 진행)"""
+def parse_expansion(raw, question):
+    """확장 프롬프트 출력 → [원 질문, ko, en] | [] (NONE) | None (형식 오류·거부 문구뿐)
+
+    eval_search.py의 expand-gen도 이 함수로 파싱해야 서비스와 같은 결과가 된다.
+    """
+    text = (raw or "").strip().strip("`").strip()
+    if re.fullmatch(r"NONE\.?", text, re.IGNORECASE) or re.match(r"NONE\b", text):
+        return []
+    found = {}
+    for line in text.splitlines():
+        m = re.match(r"\s*[-*]?\s*\"?(ko|en)\"?\s*[:：]\s*(.+)$", line, re.IGNORECASE)
+        if m:
+            found.setdefault(m.group(1).lower(), m.group(2))
+    if not found and "{" in text:  # 모델이 습관적으로 JSON을 낸 경우
+        try:
+            d = json.loads(text[text.find("{") : text.rfind("}") + 1])
+            found = {k: str(d.get(k) or "") for k in ("ko", "en")}
+        except Exception:
+            pass
     queries = [question]
+    for key in ("ko", "en"):
+        q = str(found.get(key) or "").strip().strip('",').strip()
+        if not q or q.upper() == EXPAND_NONE:
+            continue
+        if len(q) > _EXPAND_MAX_CHARS or _REFUSAL.search(q):
+            _log(f"확장 검색어에서 거부·설명 문구 제외: {q[:40]!r}")
+            continue
+        if q not in queries:
+            queries.append(q)
+    if len(queries) == 1:
+        # ko/en이 모두 NONE이면 NONE으로, 그 밖에(형식 오류·거부 문구뿐)는 실패로 본다
+        if found and all(str(v).strip().upper() == EXPAND_NONE for v in found.values()):
+            return []
+        return None
+    return queries
+
+
+def expand_query(question):
+    """→ [원 질문, ko, en] (중복·빈 값·거부 문구 제외)
+       []          : 문헌으로 답할 수 없는 질문 (확장 프롬프트가 NONE) → answer()가 "not_answerable"로 보류
+       [원 질문]    : 확장 실패 (한도 초과·형식 오류 등) → 원 질문으로만 검색 (답변은 계속 진행)
+    """
     try:
-        raw = _call(question, SYS_QUERY, retries=1, json_mode=True)
-        d = json.loads(raw[raw.find("{") : raw.rfind("}") + 1])
-        for key in ("ko", "en"):
-            q = str(d.get(key) or "").strip()
-            if q and q not in queries:
-                queries.append(q)
+        raw = _call(question, SYS_QUERY, retries=1)  # JSON 출력 모드 해제 (NONE 한 단어를 낼 수 있게)
     except Exception as e:
         _log(f"검색어 확장 실패 → 원 질문만 사용 ({str(e)[:60]})")
+        return [question]
+    queries = parse_expansion(raw, question)
+    if queries is None:
+        _log(f"검색어 확장 결과를 쓸 수 없음 → 원 질문만 사용 ({raw[:60]!r})")
+        return [question]
+    if not queries:
+        _log("검색어 확장 NONE → 문헌으로 답할 수 없는 질문")
     return queries
 
 
 def _retrieve(question, k=K):
-    """→ (청크 k개, 원 질문 기준 최고 점수, 사용한 검색어들)
+    """→ (청크 k개, 합친 상위 k개의 최고 코사인, 사용한 검색어들)
 
+    순서: 확장 → 검색 → (answer()에서) 보류 판정.
+    예전에는 원 질문 점수로 먼저 보류를 정하고 통과한 질문만 확장해, 구어체 증상 질문이 확장 기회를 못 얻었다.
     검색어마다 search를 돌려 합치고, 같은 청크는 가장 높은 점수를 남긴 뒤 점수순으로 k개를 고른다.
-    (하이브리드의 BM25가 끌어온 무관한 청크보다 의미가 가까운 청크가 위로 온다)
-    MIN_SCORE 판단은 보정 기준과 같도록 '원 질문'의 최고 점수로 한다.
-    """
-    first = _search_fn(question, k=k)
-    top = max((c["score"] for c in first), default=0.0)
-    if not EXPAND_QUERY or top < MIN_SCORE:  # 의학과 무관한 질문은 확장 호출을 아낀다
-        return first, top, [question]
+    (A의 평가 구성 gen_expandfirst_morph와 같은 방식)
+    확장이 NONE이면 검색하지 않고 ([], 0.0, []) 를 돌려준다.
 
-    queries = expand_query(question)
+    ※ 리랭커를 도입하면 마지막의 코사인 재정렬이 리랭커 순서를 덮어쓰므로 정렬 방식을 바꿔야 한다.
+    """
+    queries = expand_query(question) if EXPAND_QUERY else [question]
+    if not queries:  # NONE
+        return [], 0.0, []
     merged = {}
-    for q, chunks in [(question, first)] + [
-        (q, _search_fn(q, k=k)) for q in queries[1:]
-    ]:
-        for c in chunks:
+    for q in queries:
+        for c in _search_fn(q, k=k):
             key = c.get("id", c["c_id"])
             if key not in merged or c["score"] > merged[key]["score"]:
                 merged[key] = dict(c, query=q)
-    best = sorted(merged.values(), key=lambda c: -c["score"])[:k]
+    best = sorted(
+        merged.values(), key=lambda c: (-c["score"], str(c.get("id", c["c_id"])))
+    )[:k]
+    top = max((c["score"] for c in best), default=0.0)
     return best, top, queries
 
 
@@ -335,9 +420,30 @@ def route(message, history=None):
 # ---------------------------------------------------------------------------
 # 답변 생성
 # ---------------------------------------------------------------------------
+def is_insufficient(text):
+    """Gemini 답변이 '근거 부족 보류'인지.
+    고정 문구가 있고 인용 번호가 하나도 없을 때만 보류로 본다
+    (일부만 답하고 나머지를 "확인할 수 없습니다"라고 밝힌 답변은 보류가 아니다)."""
+    text = text or ""
+    return INSUFFICIENT.rstrip(".") in text and not re.search(r"\[\d", text)
+
+
+def _abstain(reason, sources=None, top=None, queries=None, detail=""):
+    return {
+        "answer": MSG_NOT_ANSWERABLE if reason == "not_answerable" else MSG_NO_EVIDENCE,
+        "sources": sources or [],
+        "insufficient": True,
+        "reason": reason,
+        "top_score": top,
+        "queries": queries or [],
+        "detail": detail,
+    }
+
+
 def answer(question, mode="rag", k=K):
-    """mode: "rag" | "llm" → {"answer", "sources", "insufficient", "top_score", "queries"}
-    top_score: 원 질문 검색 상위 k개 중 최고 코사인 (llm 모드는 None). MIN_SCORE 재보정용
+    """mode: "rag" | "llm" → {"answer", "sources", "insufficient", "reason", "top_score", "queries"}
+    reason   : None | "not_answerable" | "low_score" | "no_evidence" (모듈 docstring 참고)
+    top_score: 확장 검색어까지 합친 상위 k개 중 최고 코사인 (llm 모드·NONE은 None). MIN_SCORE 보정용
     queries  : 실제 검색에 쓴 검색어 (EXPAND_QUERY가 켜져 있으면 원 질문 + 한국어 + 영어)"""
     if _client is None:
         raise RuntimeError("먼저 generate.setup()을 실행하세요")
@@ -347,27 +453,29 @@ def answer(question, mode="rag", k=K):
             "answer": _call(question, SYS_LLM),
             "sources": [],
             "insufficient": False,
+            "reason": None,
             "top_score": None,
             "queries": [],
         }
 
-    # 하이브리드는 RRF 순서라 1위가 최고 점수가 아닐 수 있으므로 top은 max로 구한다
+    # ① 확장 → 검색
     chunks, top, queries = _retrieve(question, k)
+    if not queries:  # 확장 NONE: 진료비·예약·보험 등 문헌으로 답할 수 없는 질문
+        return _abstain("not_answerable", detail="expansion NONE")
+
     sources = [dict(c, num=n, cited=False) for n, c in enumerate(chunks, 1)]
 
-    if top < MIN_SCORE:  # 1차: 검색 점수로 보류
-        return {
-            "answer": INSUFFICIENT,
-            "sources": sources,
-            "insufficient": True,
-            "top_score": top,
-            "queries": queries,
-            "reason": f"max score {top:.3f} < {MIN_SCORE}",
-        }
+    # ② 하드 보류: 점수가 아주 낮을 때만
+    if top < MIN_SCORE:
+        return _abstain(
+            "low_score", sources, top, queries, f"max score {top:.3f} < {MIN_SCORE}"
+        )
 
+    # ③ 답변 (근거 부족이면 Gemini가 INSUFFICIENT로 보류 — SYS_RAG 규칙 3. 추가 호출 없음)
     prompt = f"[자료]\n{_format_chunks(chunks)}\n\n[질문]\n{question}"
     text = _call(prompt, SYS_RAG)
-    insufficient = INSUFFICIENT.rstrip(".") in text  # 2차: Gemini가 보류
+    if is_insufficient(text):
+        return _abstain("no_evidence", sources, top, queries, "gemini insufficient")
 
     # [1], [2, 3], [2,3,4] 형식 모두 인식
     cited = {
@@ -380,7 +488,8 @@ def answer(question, mode="rag", k=K):
     return {
         "answer": text,
         "sources": sources,
-        "insufficient": insufficient,
+        "insufficient": False,
+        "reason": None,
         "top_score": top,
         "queries": queries,  # 실제로 검색한 검색어 (디버깅용, 화면에는 안 나감)
     }
@@ -412,21 +521,65 @@ def _stem(question):
     return question[: m.start()] if m else question
 
 
+PIPELINE = "v2"  # 평가 결과에 기록. v2 = 확장 → 검색 → 보류 (예전 결과 행은 재사용하지 않는다)
+CALLS_PER_Q = {"llm": 1, "rag": 2}  # 문항당 Gemini 호출 수 (rag = 확장 1 + 답 1, 보류되면 1)
+
+
 def answer_mcq(question, mode="rag", k=K):
-    """→ (예측 번호, 원문, 검색 최고 점수 또는 None)"""
+    """→ (예측 번호, 원문, 검색 최고 점수 또는 None, 보류 이유 또는 None)
+
+    rag 모드는 서비스와 같은 검색 구성(_retrieve: 확장 → 검색, hybrid_morph는 search 쪽 기본값)과
+    같은 하드 보류(MIN_SCORE)를 쓴다. 보류되면 Gemini에 묻지 않고 예측 번호는 None.
+    (객관식 프롬프트는 자료를 참고만 하므로 Gemini의 '근거 부족' 보류는 없다)
+    """
     top = None
     if mode == "rag":
-        chunks = _search_fn(_stem(question)[:500], k=k)
-        top = max((c["score"] for c in chunks), default=0.0)
+        chunks, top, queries = _retrieve(_stem(question)[:500], k)
+        if not queries:
+            return None, "", None, "not_answerable"
+        if top < MIN_SCORE:
+            return None, "", top, "low_score"
         prompt = f"[자료]\n{_format_chunks(chunks, 1000)}\n\n[문제]\n{question}"
     else:
         prompt = f"[문제]\n{question}"
     raw = _call(prompt, SYS_MCQ)
-    return parse_choice(raw), raw, top
+    return parse_choice(raw), raw, top, None
+
+
+def summarize(rows, modes=("llm", "rag")):
+    """모드별 정답률 / 보류율 / 보류 제외 정답률을 따로 계산해 출력한다.
+    - 정답률(보류=오답) : 보류를 오답으로 센다 (RAG에 불리)
+    - 보류 제외 정답률  : 답한 문항만으로 센다 (RAG에 유리)
+    둘을 함께 보고해야 한쪽으로 치우친 해석을 피할 수 있다."""
+    out = {}
+    for mode in modes:
+        rs = [r for r in rows if r["mode"] == mode]
+        n = len(rs)
+        abst = [r for r in rs if r.get("abstained")]
+        answered = [r for r in rs if not r.get("abstained")]
+        correct = sum(r["correct"] for r in rs)
+        out[mode] = {
+            "n": n,
+            "acc": correct / n if n else None,
+            "abstain_rate": len(abst) / n if n else None,
+            "acc_answered": (
+                sum(r["correct"] for r in answered) / len(answered) if answered else None
+            ),
+            "parse_fail": sum(r["pred"] is None and not r.get("abstained") for r in rs),
+        }
+        o = out[mode]
+        fmt = lambda v: "-" if v is None else f"{v:.1%}"
+        print(
+            f"  {mode:4s} 정답률(보류=오답) {fmt(o['acc'])}  보류율 {fmt(o['abstain_rate'])} "
+            f"({len(abst)}/{n})  보류 제외 정답률 {fmt(o['acc_answered'])} ({len(answered)}문항)"
+            f"  답 번호 파싱 실패 {o['parse_fail']}개"
+        )
+    return out
 
 
 def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
-    """객관식(q_type 1) n문항을 뽑아 모드별 정답률 계산. out_path가 있으면 이어서 실행 가능"""
+    """객관식(q_type 1) n문항을 뽑아 모드별 정답률·보류율 계산. out_path가 있으면 이어서 실행 가능
+    Gemini 호출 수 ≈ n × (llm 1 + rag 2). 무료 한도(하루 약 500회)에 맞춰 n을 정한다."""
     qa = [json.loads(l) for l in open(qa_path, encoding="utf-8")]
     mcq = [d for d in qa if str(d["q_type"]) == "1"]
     random.seed(seed)
@@ -439,7 +592,15 @@ def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
             # 가짜 검색으로 낸 RAG 결과는 재사용하지 않는다 (search 필드가 없는 예전 파일 → 가짜로 간주)
             if r["mode"] == "rag" and r.get("search", "fake") != _search_kind:
                 continue
+            # 예전 흐름(보류 먼저, 보류 집계 없음)으로 낸 RAG 결과도 재사용하지 않는다
+            if r["mode"] == "rag" and r.get("pipeline") != PIPELINE:
+                continue
             done[(r["qa_id"], r["mode"])] = r
+
+    need = sum(
+        CALLS_PER_Q.get(m, 1) for d in sample for m in modes if (d["qa_id"], m) not in done
+    )
+    _log(f"남은 Gemini 호출 약 {need}회 (llm 1 + rag 2 /문항, 이미 있는 결과 제외)")
 
     rows = []
     for i, d in enumerate(sample, 1):
@@ -449,7 +610,7 @@ def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
             if key in done:
                 rows.append(done[key])
                 continue
-            pred, raw, top = answer_mcq(d["question"], mode)
+            pred, raw, top, reason = answer_mcq(d["question"], mode)
             r = {
                 "qa_id": d["qa_id"],
                 "ds": d["ds"],
@@ -459,7 +620,10 @@ def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
                 "pred": pred,
                 "correct": gold is not None and pred == gold,
                 "search": _search_kind if mode == "rag" else None,
+                "pipeline": PIPELINE if mode == "rag" else None,
                 "top_score": top,  # MIN_SCORE 보정용 (compare.threshold)
+                "abstained": reason is not None,
+                "reason": reason,
                 "raw": raw,
             }
             rows.append(r)
@@ -474,9 +638,5 @@ def evaluate(qa_path, n=20, seed=0, out_path=None, modes=("llm", "rag")):
     )
     if "rag" in modes and _search_kind == "fake":
         print("  ※ RAG는 가짜 검색 결과입니다 — 정답률을 해석하지 마세요")
-    for mode in modes:
-        rs = [r for r in rows if r["mode"] == mode]
-        acc = sum(r["correct"] for r in rs) / max(len(rs), 1)
-        miss = sum(r["pred"] is None for r in rs)
-        print(f"  {mode:4s} 정답률 {acc:.1%}  (답 번호 파싱 실패 {miss}개)")
+    summarize(rows, modes)
     return rows
