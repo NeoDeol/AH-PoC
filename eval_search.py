@@ -612,13 +612,11 @@ def cmd_judge(a):
         for attempt in range(2):
             docs = [(h, texts[h]) for h in missing]
             try:
-                got = _judge_one(gen, rec, docs)
-            except Exception as e:
-                if _is_daily_limit(e):
-                    _log("Gemini 일일 한도 초과 → 중단 (판정 캐시는 유지, 다음에 이어서)")
-                    _log(f"완료: 호출 {calls}회")
-                    return
-                raise
+                got = _with_rate_limit_retry(lambda: _judge_one(gen, rec, docs))
+            except DailyLimit:
+                _log("Gemini 일일 한도 초과 → 중단 (판정 캐시는 유지, 다음에 이어서)")
+                _log(f"완료: 호출 {calls}회")
+                return
             calls += 1
             with open(cpath, "a", encoding="utf-8") as f:
                 for h, g in got.items():
@@ -1219,6 +1217,26 @@ def _is_daily_limit(e):
     return "per day" in s or "perday" in s
 
 
+class DailyLimit(Exception):
+    """Gemini 일일 한도 소진 (내일 이어서)"""
+
+
+def _with_rate_limit_retry(fn, tries=4, wait=65):
+    """분당 한도(429, 'per day' 아님)면 wait초 기다렸다 같은 호출을 다시. 일일 한도면 DailyLimit."""
+    for i in range(tries):
+        try:
+            return fn()
+        except Exception as e:
+            if _is_daily_limit(e):
+                raise DailyLimit(str(e)[:200])
+            m = str(e)
+            if ("429" in m or "RESOURCE_EXHAUSTED" in m) and i < tries - 1:
+                _log(f"  분당 한도로 추정 → {wait}초 대기 후 재시도 ({i + 1}/{tries - 1})")
+                time.sleep(wait)
+                continue
+            raise
+
+
 # ---------------------------------------------------------------------------
 # expand-gen: 확장 검색어(ko/en)를 모든 평가 질의에 대해 만들어 캐시 (재개 가능)
 #   대상 = gate 질의 집합(양성·무관·안정성셋) + dev 100문항.  이미 있는 것(gen_retrieve_morph run 포함)은 건너뜀.
@@ -1245,12 +1263,12 @@ def cmd_expand_gen(a):
             break
         calls += 1
         try:
-            raw = gen._call(q, gen.SYS_QUERY, retries=2, json_mode=True)
+            raw = _with_rate_limit_retry(lambda: gen._call(q, gen.SYS_QUERY, retries=2, json_mode=True))
             d = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+        except DailyLimit:
+            _log("Gemini 일일 한도 초과 → 중단 (캐시에 저장된 만큼은 유지, 다음에 이어서)")
+            break
         except Exception as e:
-            if _is_daily_limit(e):
-                _log("Gemini 일일 한도 초과 → 중단 (캐시에 저장된 만큼은 유지, 다음에 이어서)")
-                break
             fails += 1
             _log(f"  실패 {fails}: {str(e)[:70]}")
             if fails >= 3:
@@ -1335,11 +1353,12 @@ def cmd_gate_llm(a):
             c = calls[k]
             done += 1
             try:
-                text = gen._call(f"[자료]\n{gen._format_chunks(c['chunks'])}\n\n[질문]\n{c['q']}", gen.SYS_RAG, retries=2)
+                prompt = f"[자료]\n{gen._format_chunks(c['chunks'])}\n\n[질문]\n{c['q']}"
+                text = _with_rate_limit_retry(lambda: gen._call(prompt, gen.SYS_RAG, retries=2))
+            except DailyLimit:
+                _log("Gemini 일일 한도 초과 → 중단 (재개 가능)")
+                break
             except Exception as e:
-                if _is_daily_limit(e):
-                    _log("Gemini 일일 한도 초과 → 중단 (재개 가능)")
-                    break
                 fails += 1
                 _log(f"  실패 {fails}: {str(e)[:70]}")
                 if fails >= 3:
@@ -1444,11 +1463,23 @@ def _cluster_ci(rows, metric, n=BOOTSTRAP, seed=SEED):
     return float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5))
 
 
-def agreement_section(rows, title, suspect=()):
+def _sign_test_p(k_more, k_less):
+    """양쪽 검정 정확 부호검정 p (어긋난 건 중 한쪽이 더 후한 쪽인지)"""
+    from math import comb
+    n = k_more + k_less
+    if n == 0:
+        return 1.0
+    m = min(k_more, k_less)
+    return min(1.0, 2 * sum(comb(n, i) for i in range(m + 1)) / 2 ** n)
+
+
+def agreement_section(rows, title, suspect=(), notes=()):
     """Gemini(llm) vs Claude(other) 일치도 → markdown 줄 목록"""
     if not rows:
         return []
     L = [f"### {title}", ""]
+    if notes:
+        L += [f"> ⚠ {x}" for x in notes] + [""]
 
     def block(rs, tag):
         k = _kappas(rs)
@@ -1482,13 +1513,19 @@ def agreement_section(rows, title, suspect=()):
     groups = sorted({r["group"] for r in rows if r["group"]})
     if len(groups) > 1:
         L += ["구성 출처별 일치 (Gemini 확장 구성에서만 나온 청크에서 Gemini 판정이 더 후한지 보려는 것):", "",
-              "| 출처 | 건수 | 일치율 | 가중 κ (선형) | Gemini가 더 후함 | Claude가 더 후함 |", "|---|---|---|---|---|---|"]
+              "| 출처 | 건수 | 정확 일치 | 가중 κ (선형) | Gemini가 더 후함 | Claude가 더 후함 | 방향 부호검정 p | "
+              "0↔1 경계 불일치 | 1↔2 경계 불일치 | 0↔2 |", "|---|---|---|---|---|---|---|---|---|---|"]
         for gname in groups:
             rs = [r for r in rows if r["group"] == gname]
             k = _kappas(rs)
-            L.append(f"| {gname} | {k['n']} | {k['agree'] / k['n']:.1%} | {k['linear']:.3f} | "
-                     f"{sum(r['llm'] > r['other'] for r in rs)} | {sum(r['llm'] < r['other'] for r in rs)} |")
+            mg, mc = sum(r["llm"] > r["other"] for r in rs), sum(r["llm"] < r["other"] for r in rs)
+            pair = lambda x, y: sum({r["llm"], r["other"]} == {x, y} for r in rs)
+            L.append(f"| {gname} | {k['n']} | {k['agree']}/{k['n']} ({k['agree'] / k['n']:.1%}) | {k['linear']:.3f} | "
+                     f"{mg} | {mc} | {_sign_test_p(mg, mc):.2f} | {pair(0, 1)} | {pair(1, 2)} | {pair(0, 2)} |")
+        L += ["", "부호검정 p가 크면 '어긋날 때 어느 쪽이 더 후한지'에 방향성이 있다고 볼 근거가 없다는 뜻이다 (표본이 작아 검정력도 낮다)."]
         L.append("")
+    for x in notes:
+        pass
     L.append("※ Claude 판정은 사람 정답이 아니라 다른 계열 모델의 교차 판정이다. 표본이 작아 CI가 넓다.")
     return L + [""]
 
@@ -1496,9 +1533,16 @@ def agreement_section(rows, title, suspect=()):
 def agreement_report_lines():
     suspect = set(load_gold_suspect())
     L = []
-    L += agreement_section(read_cross_csv(CHECK_V1), "판정 신뢰도 ① human_check_dev.csv — Gemini vs Claude 교차 판정", suspect)
-    L += agreement_section(read_cross_csv(CHECK_V2, CHECK_V2_KEY),
-                           "판정 신뢰도 ② human_check_dev_v2.csv (구성 출처 층화) — Gemini vs Claude 교차 판정", suspect)
+    L += agreement_section(
+        read_cross_csv(CHECK_V1), "판정 신뢰도 ① human_check_dev.csv — Gemini vs Claude 교차 판정", suspect,
+        notes=["이 CSV에는 llm_grade(Gemini 등급) 열이 같은 파일에 들어 있었다. 판정자(Claude)가 판정 전에 그 열을 볼 수 있었는지는 "
+               "확인되지 않았으므로, 볼 수 있었다면 일치도가 과대평가되었을 수 있다."])
+    L += agreement_section(
+        read_cross_csv(CHECK_V2, CHECK_V2_KEY),
+        "판정 신뢰도 ② human_check_dev_v2.csv (구성 출처 층화) — Gemini vs Claude 교차 판정", suspect,
+        notes=["판정자(Claude)가 판정 전에 key 파일(human_check_dev_v2_key.csv, Gemini 등급)을 볼 수 있었다. "
+               "이 CSV는 llm_grade 를 본 파일에서 일부러 뺐지만 판정이 완전히 독립적이었다고 볼 수 없으므로, "
+               "Gemini 등급에 끌렸다면 일치도(κ)는 과대평가되고 '자기 구성 우대 편향'은 과소평가되었을 수 있다."])
     return L
 
 
@@ -1726,14 +1770,14 @@ def main(argv=None):
     s = sub.add_parser("expand-gen"); common(s)
     s.add_argument("--plan", action="store_true", help="필요한 Gemini 호출 수만 세고 종료")
     s.add_argument("--budget", type=int, default=0, help="Gemini 호출 예산 (0 = 제한 없음)")
-    s.add_argument("--sleep", type=float, default=2)
+    s.add_argument("--sleep", type=float, default=4)
 
     s = sub.add_parser("gate-llm"); common(s)
     s.add_argument("--data-dir", required=True)
     s.add_argument("--plan", action="store_true", help="필요한 Gemini 호출 수만 세고 종료")
     s.add_argument("--budget", type=int, default=0, help="Gemini 호출 예산 (0 = 제한 없음)")
     s.add_argument("--no-noise", action="store_true", help="같은 입력 2회 호출(노이즈) 제외")
-    s.add_argument("--sleep", type=float, default=2)
+    s.add_argument("--sleep", type=float, default=4)
 
     a = p.parse_args(argv)
     {"sample": cmd_sample, "stability-gen": cmd_stability_gen, "run": cmd_run, "judge": cmd_judge,
