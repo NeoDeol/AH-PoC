@@ -379,6 +379,82 @@ def _expand_first_retrieve(search, queries, kwargs, k=K_MAIN):
     return best, max((c["score"] for c in best), default=0.0)
 
 
+# ---------------------------------------------------------------------------
+# 확장 프롬프트 수정안 (평가 전용: generate.py 의 SYS_QUERY 는 바꾸지 않음)
+#   현재 프롬프트는 '의학 질문이 아니면 어떻게 하라'는 지시가 없어서 Gemini 가 ① 의학 쪽 각도를 억지로 붙이거나
+#   ("날씨" → "날씨 건강 영향") ② 거부 문구를 검색어 자리에 적는다 ("질문 내용이 의학적이지 않아 …", "Not a health related
+#   question") → 그 문구가 검색어로 쓰여 무관 질문 점수가 올라감 (무관 질문 통과 6/40 → 14/40).
+#   수정안: 의학·건강 질문이 아니면 정확히 NONE 만 답하게 하고, 그래도 거부 문구가 오면 코드에서 걸러 검색어로 쓰지 않는다.
+#   NONE(또는 거부 문구) → 검색 없이 바로 보류 (구성 gen_expandfirst_none_morph).
+# ---------------------------------------------------------------------------
+EXPAND_FIRST_NONE = "gen_expandfirst_none_morph"
+CONFIGS[EXPAND_FIRST_NONE] = ({"mode": "hybrid"}, "morph")
+EXPAND_V2_VER = "x2"
+SYS_QUERY_V2 = """사용자의 질문이 의학·건강 질문일 때만 의학 문서 검색용 검색어로 바꿉니다.
+의학·건강 질문: 증상, 질병, 검사, 치료, 약, 부작용, 예방, 영양·건강관리, 임신·출산, 사람의 몸과 마음의 건강.
+
+[의학·건강 질문이 아닌 경우]
+일상 대화·인사, 날씨, 요리, 여행, 투자·금융, 프로그래밍, 쇼핑, 병원 예약·진료비·보험·의료 정책 같은 행정·제도 질문,
+반려동물·동물의 건강, 의학 문서로 답할 수 없는 질문은 다른 말 없이 정확히 NONE 이라고만 답합니다.
+설명, 사과, 거부 문구("의학적이지 않아…", "Not a health question")를 쓰지 않습니다. 검색어 자리에도 쓰지 않습니다.
+
+[의학·건강 질문인 경우]
+JSON으로만 답합니다: {"ko": "...", "en": "..."}
+- ko: 핵심 의학 용어 위주의 한국어 검색어 (구어체는 의학 용어로. 예: "열이나" → "발열")
+- en: 같은 내용의 영어 검색어
+- 질문에 없는 병명을 추측해서 넣지 않습니다."""
+
+
+def _expansions_v2_path(model):
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", model)
+    return OUT_DIR / f"expansions_{EXPAND_V2_VER}_{safe}.json"
+
+
+def load_expansions_v2(model):
+    """→ {sha1(질문): {"status", "queries"}}  status: ok | partial(ko/en 중 하나가 거부 문구라 버림) | none(NONE) |
+    refused_text(거부 문구만 옴 → none 과 같게 처리) | bad(JSON 아님·빈 응답 → 원 질문만 검색, 별도 집계)"""
+    return _read_json(_expansions_v2_path(model), {})
+
+
+def parse_expansion_v2(question, raw):
+    """Gemini 응답 → (status, queries). queries[0] 은 항상 원 질문. 거부 문구·NONE 은 검색어로 넣지 않는다."""
+    r = (raw or "").strip()
+    if r.strip("\"'`. \n").upper() == "NONE":
+        return "none", [question]
+    if not r:
+        return "bad", [question]
+    try:
+        d = json.loads(r[r.find("{"): r.rfind("}") + 1])
+    except Exception:
+        return ("refused_text" if _REFUSAL.search(r) else "bad"), [question]
+    out, dropped = [question], 0
+    for key in ("ko", "en"):
+        v = str(d.get(key) or "").strip() if isinstance(d, dict) else ""
+        if not v:
+            continue
+        if v.strip(". ").upper() == "NONE" or _REFUSAL.search(v):
+            dropped += 1
+            continue
+        if v not in out:
+            out.append(v)
+    if len(out) == 1:
+        return ("refused_text" if dropped else "bad"), [question]
+    return ("partial" if dropped else "ok"), out
+
+
+def expansion_abstains(entry):
+    """v2 확장 결과가 '의학 질문 아님' 신호인가 → 검색 없이 바로 보류"""
+    return entry["status"] in ("none", "refused_text")
+
+
+def _expand_first_none(search, entry, kwargs, k=K_MAIN):
+    """확장 먼저(NONE이면 바로 보류) → (청크, 최고 코사인, 바로 보류 여부)"""
+    if expansion_abstains(entry):
+        return [], 0.0, True
+    chunks, top = _expand_first_retrieve(search, list(entry["queries"]), kwargs, k)
+    return chunks, top, False
+
+
 def _merge_retrieve(search, q, queries, kwargs, strategy, ce=None, k=K_MAIN):
     lists = [search.search(qq, k=MERGE_DEPTH, **kwargs) for qq in queries]
     by_id = {}
@@ -443,6 +519,19 @@ def cmd_run(a):
         if miss:
             raise ValueError(f"{EXPAND_FIRST}: 확장 검색어가 없는 질의 {len(miss)}개 → "
                              f"먼저 `expand-gen` 실행 (Gemini 한도가 풀린 뒤)")
+    exp_v2 = None
+    if EXPAND_FIRST_NONE in todo:  # 수정 프롬프트(v2) 확장 검색어가 다 있어야 함 (expand-gen --prompt v2)
+        exp_v2 = load_expansions_v2(_default_model())
+        miss = set()
+        for s_ in sets:
+            its = load_set(s_, a.qa_dir)
+            if s_ == "quality":
+                dev = set(_read_json(QUESTIONS_PATH)["dev"])
+                its = [it for it in its if it[0] in dev]
+            miss |= {q for _, q, _ in its if sha1(q) not in exp_v2}
+        if miss:
+            raise ValueError(f"{EXPAND_FIRST_NONE}: 수정 프롬프트(v2) 확장 검색어가 없는 질의 {len(miss)}개 → "
+                             f"먼저 `expand-gen --prompt v2` 실행 (Gemini 호출)")
     t0 = time.time()
     search.load(a.data_dir, bm25_cache=a.bm25_cache, use_bm25=tok is not None,
                 bm25_tokenizer=tok or None)
@@ -495,6 +584,7 @@ def cmd_run(a):
         results, lat, gate, texts, queries_used = {}, {}, {}, {}, {}
         for n, (qkey, q, _) in enumerate(items, 1):
             t = time.perf_counter()
+            none_flag = False
             if cfg in MERGE:
                 first = search.search(q, k=K_MAIN, **kwargs)
                 top = max((c["score"] for c in first), default=0.0)
@@ -505,6 +595,11 @@ def cmd_run(a):
             elif cfg == EXPAND_FIRST:
                 qs = list(exp_all[sha1(q)])
                 chunks, top = _expand_first_retrieve(search, qs, kwargs)
+                queries_used[qkey] = qs
+            elif cfg == EXPAND_FIRST_NONE:
+                ent = exp_v2[sha1(q)]
+                chunks, top, none_flag = _expand_first_none(search, ent, kwargs)
+                qs = ["NONE"] if none_flag else list(ent["queries"])
                 queries_used[qkey] = qs
             elif _is_gen(cfg):
                 if replay:
@@ -517,9 +612,11 @@ def cmd_run(a):
                 chunks = search.search(q, k=K_EVAL, **kwargs)
                 top = max((c["score"] for c in chunks[:K_MAIN]), default=0.0)
             lat[qkey] = time.perf_counter() - t
-            if _is_gen(cfg) and cfg != EXPAND_FIRST and len(qs) > 1 and not replay:
+            if _is_gen(cfg) and cfg not in (EXPAND_FIRST, EXPAND_FIRST_NONE) and len(qs) > 1 and not replay:
                 time.sleep(a.sleep)  # Gemini 호출 간격 (지연 측정에는 넣지 않음)
             gate[qkey] = {"top": round(float(top), 4), "insufficient": bool(top < min_score)}
+            if cfg == EXPAND_FIRST_NONE:
+                gate[qkey]["none"] = bool(none_flag)   # 확장 단계에서 '의학 질문 아님'으로 바로 보류한 질의
             results[qkey] = []
             for c in chunks:
                 h = sha1(c["text"])
@@ -1302,7 +1399,56 @@ def _with_rate_limit_retry(fn, tries=4, wait=65, net_tries=20, net_wait=30):
 #   대상 = gate 질의 집합(양성·무관·안정성셋) + dev 100문항.  이미 있는 것(gen_retrieve_morph run 포함)은 건너뜀.
 #   용도: ① xcos 기준(원 질문+확장 검색어 max cos) ② 확장→검색→보류 순서 구성(gen_expandfirst_morph)
 # ---------------------------------------------------------------------------
+def _expand_gen_v2(a):
+    """수정 프롬프트(SYS_QUERY_V2)로 확장 검색어를 별도 캐시(expansions_x2_<모델>.json)에 생성. 재개 가능."""
+    pos_q, neg_q, stab, all_q, _ = _gate_sets(a)
+    dev_all = [q for _, q, _ in load_split("dev", a.qa_dir)]
+    qs = list(dict.fromkeys(all_q + dev_all))
+    model = a.model or _default_model()
+    exp = load_expansions_v2(model)
+    need = [q for q in qs if sha1(q) not in exp]
+    grp = {"dev": set(dev_all), "무관": {t for t, _ in neg_q}, "안정성셋": {t for _, ts in stab for t in ts}}
+    _log(f"[v2 프롬프트] 질의 {len(qs)}개 중 캐시에 있음 {len(qs) - len(need)}개, 필요 {len(need)}개 "
+         + "(" + ", ".join(f"{k} {sum(q in v for q in need)}" for k, v in grp.items()) + f") → Gemini 호출 {len(need)}회")
+    if a.plan or not need:
+        return
+    gen = setup_gemini(a.model)
+    path = _expansions_v2_path(gen.MODEL)
+    calls = fails = 0
+    for q in need:
+        if a.budget and calls >= a.budget:
+            _log(f"예산 {a.budget}회 소진 → 남은 {len(need) - calls}개는 다음에")
+            break
+        calls += 1
+        try:
+            raw = _with_rate_limit_retry(lambda: gen._call(q, SYS_QUERY_V2, retries=2, json_mode=False))
+        except DailyLimit:
+            _log("Gemini 일일 한도 초과 → 중단 (저장된 만큼은 유지, 다음에 이어서)")
+            break
+        except NetworkDown as e:
+            _log(f"네트워크가 끊겨 중단 ({e}) → 연결 후 같은 명령으로 이어서 실행")
+            break
+        except Exception as e:
+            fails += 1
+            _log(f"  실패 {fails}: {str(e)[:70]}")
+            if fails >= 3:
+                _log("연속 3회 실패 → 중단")
+                break
+            continue
+        fails = 0
+        status, queries = parse_expansion_v2(q, raw)
+        exp[sha1(q)] = {"status": status, "queries": queries, "raw": raw[:300]}
+        _write_json(path, exp)
+        time.sleep(a.sleep)
+    _write_json(path, exp)
+    from collections import Counter
+    c = Counter(v["status"] for v in exp.values())
+    _log(f"호출 {calls}회, 남은 질의 {len([q for q in qs if sha1(q) not in exp])}개, 상태 {dict(c)} → {path}")
+
+
 def cmd_expand_gen(a):
+    if getattr(a, "prompt", "v1") == "v2":
+        return _expand_gen_v2(a)
     pos_q, neg_q, stab, all_q, _ = _gate_sets(a)
     dev_all = [q for _, q, _ in load_split("dev", a.qa_dir)]
     qs = list(dict.fromkeys(all_q + dev_all))
@@ -1894,16 +2040,37 @@ def cmd_report_order(a):
     dev_q = [q for k, q, _ in load_split("dev", a.qa_dir)]
     groups = {"dev": dev_q, "무관 질문": [t for _, t, _ in off_items],
               "안정성셋": [t for _, t, _ in load_stability()]}
-    lines += ["", "### 확장 검색어 결과 상태", "",
-              "| 질의 묶음 | 질의 수 | 정상 확장 | 거부 문구가 확장으로 옴 | 확장 비어 있음·원문과 같음 | 생성 실패로 캐시에 없음 |",
-              "|---|---|---|---|---|---|"]
-    for gname, qs in groups.items():
-        have = [q for q in qs if sha1(q) in exp]
-        empty = [q for q in have if len(exp[sha1(q)]) <= 1]
-        refused = [q for q in have if q not in empty and is_refusal_expansion(exp[sha1(q)])]
-        lines.append(f"| {gname} | {len(qs)} | {len(have) - len(empty) - len(refused)} | {len(refused)} | "
-                     f"{len(empty)} | {len(qs) - len(have)} |")
-    lines += ["", "확장 검색어는 두 순서 모두 같은 캐시(expand-gen)에서 가져와, 순서 차이만 비교한다 (Gemini 출력의 무작위성 제거)."]
+    v2 = new == EXPAND_FIRST_NONE
+    exp2 = load_expansions_v2(model) if v2 else {}
+    if v2:
+        from collections import Counter
+        lines += ["", "### 수정 프롬프트(v2) 확장 결과 상태", "",
+                  "| 질의 묶음 | 질의 수 | 정상 확장 | 일부 거부 문구 버림 | NONE | 거부 문구만 옴 (NONE처럼 보류) | 응답 이상 (원 질문만 검색) | 캐시에 없음 |",
+                  "|---|---|---|---|---|---|---|---|"]
+        for gname, qs in groups.items():
+            c = Counter(exp2[sha1(q)]["status"] for q in qs if sha1(q) in exp2)
+            lines.append(f"| {gname} | {len(qs)} | {c['ok']} | {c['partial']} | {c['none']} | {c['refused_text']} | "
+                         f"{c['bad']} | {sum(sha1(q) not in exp2 for q in qs)} |")
+        ab = lambda qs: sum(expansion_abstains(exp2[sha1(q)]) for q in qs if sha1(q) in exp2)
+        nm = [t for _, t, kd in off_items if kd == "nonmed"]
+        nr = [t for _, t, kd in off_items if kd == "near"]
+        lines += ["", "**확장 단계에서 바로 보류(NONE·거부 문구)된 질의** — 무관 질문은 많을수록 좋고, 의학 질문(dev·안정성셋)은 0에 가까워야 한다:", "",
+                  "| 묶음 | 바로 보류 |", "|---|---|",
+                  f"| 무관 질문 비의학 | {ab(nm)}/{len(nm)} |", f"| 무관 질문 의학 유사 | {ab(nr)}/{len(nr)} |",
+                  f"| **dev (의학 질문인데 잃는 비용)** | **{ab(groups['dev'])}/{len(groups['dev'])}** |",
+                  f"| **안정성셋 (의학 질문인데 잃는 비용)** | **{ab(groups['안정성셋'])}/{len(groups['안정성셋'])}** |"]
+    else:
+        lines += ["", "### 확장 검색어 결과 상태", "",
+                  "| 질의 묶음 | 질의 수 | 정상 확장 | 거부 문구가 확장으로 옴 | 확장 비어 있음·원문과 같음 | 생성 실패로 캐시에 없음 |",
+                  "|---|---|---|---|---|---|"]
+        for gname, qs in groups.items():
+            have = [q for q in qs if sha1(q) in exp]
+            empty = [q for q in have if len(exp[sha1(q)]) <= 1]
+            refused = [q for q in have if q not in empty and is_refusal_expansion(exp[sha1(q)])]
+            lines.append(f"| {gname} | {len(qs)} | {len(have) - len(empty) - len(refused)} | {len(refused)} | "
+                         f"{len(empty)} | {len(qs) - len(have)} |")
+    lines += ["", "확장 검색어는 두 순서 모두 같은 캐시(expand-gen)에서 가져와, 순서 차이만 비교한다 (Gemini 출력의 무작위성 제거)."
+              if not v2 else "현재 순서는 기존 프롬프트(v1), 이 구성은 수정 프롬프트(v2)로 만든 확장 검색어를 쓴다 → 프롬프트와 NONE 규칙의 효과가 함께 들어 있다."]
 
     # 확장으로 통과하게 된 무관 질문
     flipped = [k for k in o_new["gate"] if kinds[k] and o_cur["gate"][k]["insufficient"] and not o_new["gate"][k]["insufficient"]]
@@ -1912,8 +2079,13 @@ def cmd_report_order(a):
     if flipped or both:
         lines += ["| 질문 | 종류 | 원 질문 점수 → 확장 후 점수 | 상태 | 확장 검색어 (ko / en) |", "|---|---|---|---|---|"]
         for k in sorted(flipped + both, key=lambda x: (x not in flipped, x)):
-            ex = exp.get(sha1(txt[k]), [txt[k]])[1:]
-            flag = " ⚠거부 문구" if is_refusal_expansion(exp.get(sha1(txt[k]), [txt[k]])) else ""
+            if v2:
+                ent = exp2.get(sha1(txt[k]), {"status": "?", "queries": [txt[k]]})
+                ex = ["NONE(바로 보류)"] if expansion_abstains(ent) else ent["queries"][1:]
+                flag = f" [{ent['status']}]"
+            else:
+                ex = exp.get(sha1(txt[k]), [txt[k]])[1:]
+                flag = " ⚠거부 문구" if is_refusal_expansion(exp.get(sha1(txt[k]), [txt[k]])) else ""
             lines.append(f"| {txt[k]} | {'의학 유사' if kinds[k] == 'near' else '비의학'} | "
                          f"{o_cur['gate'][k]['top']:.3f} → {o_new['gate'][k]['top']:.3f} | "
                          f"{'확장으로 새로 통과' if k in flipped else '원래 통과'} | {' / '.join(ex)}{flag} |")
@@ -1925,8 +2097,9 @@ def cmd_report_order(a):
               f"구어체 {np.mean(dtop_s):+.3f}"]
     text = "\n".join(lines)
     print(text)
-    (OUT_DIR / "report_order.md").write_text(text + "\n", encoding="utf-8")
-    _log(f"저장: {OUT_DIR / 'report_order.md'}")
+    out_name = "report_order.md" if new == EXPAND_FIRST else f"report_order_{new}.md"
+    (OUT_DIR / out_name).write_text(text + "\n", encoding="utf-8")
+    _log(f"저장: {OUT_DIR / out_name}")
 
 
 def cmd_export_csv(a):
@@ -2036,6 +2209,8 @@ def main(argv=None):
     s.add_argument("--gemini-only", type=int, default=24, help="Gemini 구성에서만 나온 청크 수 (n의 절반 이상)")
 
     s = sub.add_parser("expand-gen"); common(s)
+    s.add_argument("--prompt", choices=["v1", "v2"], default="v1",
+                   help="v1: 현재 서비스 프롬프트, v2: 의학 질문이 아니면 NONE 을 답하는 수정안 (평가 전용, 별도 캐시)")
     s.add_argument("--plan", action="store_true", help="필요한 Gemini 호출 수만 세고 종료")
     s.add_argument("--budget", type=int, default=0, help="Gemini 호출 예산 (0 = 제한 없음)")
     s.add_argument("--sleep", type=float, default=4)
