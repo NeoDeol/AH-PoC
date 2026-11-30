@@ -178,6 +178,15 @@ def load_split(split, qa_dir):
     return [(k, query_of(qa[k]), qa[k]) for k in keys]
 
 
+def _set_hash(set_name):
+    """안정성셋/무관 질문 세트의 내용 해시 (품질셋은 키만 쓰므로 None). run 결과가 현재 세트 기준인지 확인하는 데 쓴다."""
+    if set_name == "stability":
+        return sha1("|".join(t for _, t, _ in load_stability()))
+    if set_name == "offtopic":
+        return sha1("|".join(t for _, t, _ in load_offtopic()))
+    return None
+
+
 def load_offtopic():
     """무관 질문 세트 → [(f"o:<id>", text, kind)]  kind = nonmed(비의학) | near(의학 유사)"""
     return [(f"o:{x['id']}", x["text"], x["kind"]) for x in _read_json(EVAL_DIR / "offtopic_set.json")["items"]]
@@ -535,6 +544,7 @@ def cmd_run(a):
             "results": results, "lat": {k: round(v, 4) for k, v in lat.items()},
             "gate": gate, "queries_used": queries_used, "texts": texts,
             "replayed_queries_from": a.replay_queries if _is_gen(cfg) else None,
+            "set_hash": _set_hash(set_name),   # 안정성셋·무관 질문 세트가 바뀌면 낡은 결과를 알아보기 위한 표시
         })
         _log(f"  저장: {_run_path(set_name, cfg)}  (p50 {np.percentile(lv, 50):.3f}s, p95 {np.percentile(lv, 95):.3f}s)")
 
@@ -641,6 +651,10 @@ def cmd_judge(a):
                 got = _with_rate_limit_retry(lambda: _judge_one(gen, rec, docs))
             except DailyLimit:
                 _log("Gemini 일일 한도 초과 → 중단 (판정 캐시는 유지, 다음에 이어서)")
+                _log(f"완료: 호출 {calls}회")
+                return
+            except NetworkDown as e:
+                _log(f"네트워크가 끊겨 중단 ({e}) → 연결 후 같은 명령으로 이어서 실행 (판정 캐시는 유지, 실패한 질문은 저장 안 됨)")
                 _log(f"완료: 호출 {calls}회")
                 return
             calls += 1
@@ -1233,18 +1247,48 @@ class DailyLimit(Exception):
     """Gemini 일일 한도 소진 (내일 이어서)"""
 
 
-def _with_rate_limit_retry(fn, tries=4, wait=65):
-    """분당 한도(429, 'per day' 아님)면 wait초 기다렸다 같은 호출을 다시. 일일 한도면 DailyLimit."""
-    for i in range(tries):
+class NetworkDown(Exception):
+    """네트워크가 오래 끊김 (재시도를 다 썼음). 캐시는 그대로이니 같은 명령으로 이어서 실행"""
+
+
+_NET_HINTS = ("connect", "network", "getaddrinfo", "name resolution", "temporary failure", "remoteprotocol",
+              "readerror", "writeerror", "timeout", "timed out", "unreachable", "reset by peer", "broken pipe",
+              "ssl", "eof occurred", "503", "500", "unavailable", "deadline")
+
+
+def _is_network_error(e):
+    s = (type(e).__name__ + " " + str(e)).lower()
+    return any(h in s for h in _NET_HINTS)
+
+
+def _with_rate_limit_retry(fn, tries=4, wait=65, net_tries=20, net_wait=30):
+    """Gemini 호출 재시도.
+    - 일일 한도('per day')      → DailyLimit (내일 이어서)
+    - 분당 한도(429)            → wait초 기다렸다 같은 호출을 다시 (tries회)
+    - 네트워크 오류/5xx/시간 초과 → 30초부터 2배씩(최대 120초) 늘려 가며 net_tries회(약 35분) 재시도,
+                                  그래도 안 되면 NetworkDown (실패한 호출은 캐시에 저장하지 않으므로 재실행 시 다시 호출됨)"""
+    rl, net = 0, 0
+    while True:
         try:
             return fn()
         except Exception as e:
             if _is_daily_limit(e):
                 raise DailyLimit(str(e)[:200])
             m = str(e)
-            if ("429" in m or "RESOURCE_EXHAUSTED" in m) and i < tries - 1:
-                _log(f"  분당 한도로 추정 → {wait}초 대기 후 재시도 ({i + 1}/{tries - 1})")
-                time.sleep(wait)
+            if "429" in m or "RESOURCE_EXHAUSTED" in m:
+                rl += 1
+                if rl < tries:
+                    _log(f"  분당 한도로 추정 → {wait}초 대기 후 재시도 ({rl}/{tries - 1})")
+                    time.sleep(wait)
+                    continue
+                raise
+            if _is_network_error(e):
+                net += 1
+                if net >= net_tries:
+                    raise NetworkDown(f"{type(e).__name__}: {m[:120]}")
+                w = min(net_wait * 2 ** (net - 1), 120)
+                _log(f"  네트워크/서버 오류({type(e).__name__}) → {w}초 후 재시도 ({net}/{net_tries - 1})")
+                time.sleep(w)
                 continue
             raise
 
@@ -1258,7 +1302,7 @@ def cmd_expand_gen(a):
     pos_q, neg_q, stab, all_q, _ = _gate_sets(a)
     dev_all = [q for _, q, _ in load_split("dev", a.qa_dir)]
     qs = list(dict.fromkeys(all_q + dev_all))
-    model = _default_model()
+    model = a.model or _default_model()
     exp = load_expansions(model)
     need = [q for q in qs if sha1(q) not in exp]
     grp = {"dev": set(dev_all), "무관": {t for t, _ in neg_q}, "안정성셋": {t for _, ts in stab for t in ts}}
@@ -1280,6 +1324,9 @@ def cmd_expand_gen(a):
         except DailyLimit:
             _log("Gemini 일일 한도 초과 → 중단 (캐시에 저장된 만큼은 유지, 다음에 이어서)")
             break
+        except NetworkDown as e:
+            _log(f"네트워크가 끊겨 중단 ({e}) → 연결 후 같은 명령으로 이어서 실행 (실패한 질의는 저장 안 됨)")
+            break
         except Exception as e:
             fails += 1
             _log(f"  실패 {fails}: {str(e)[:70]}")
@@ -1294,8 +1341,7 @@ def cmd_expand_gen(a):
             if v and v not in out:
                 out.append(v)
         exp[sha1(q)] = out
-        if calls % 10 == 0:
-            _write_json(path, exp)
+        _write_json(path, exp)   # 성공할 때마다 저장 (갑자기 끊겨도 잃는 것 없음)
         time.sleep(a.sleep)
     _write_json(path, exp)
     left = [q for q in qs if sha1(q) not in exp]
@@ -1315,7 +1361,7 @@ def cmd_gate_llm(a):
 
     pos_q, neg_q, stab, all_q, _ = _gate_sets(a)
     feats = _read_json(OUT_DIR / "gate_features.json")
-    model = _default_model()
+    model = a.model or _default_model()
     texts, meta = search._load_chunks(os.path.join(a.data_dir, "chunks.jsonl.gz"))
 
     def own_chunks(q):
@@ -1370,6 +1416,9 @@ def cmd_gate_llm(a):
             except DailyLimit:
                 _log("Gemini 일일 한도 초과 → 중단 (재개 가능)")
                 break
+            except NetworkDown as e:
+                _log(f"네트워크가 끊겨 중단 ({e}) → 연결 후 같은 명령으로 이어서 실행 (실패한 호출은 저장 안 됨)")
+                break
             except Exception as e:
                 fails += 1
                 _log(f"  실패 {fails}: {str(e)[:70]}")
@@ -1384,6 +1433,65 @@ def cmd_gate_llm(a):
             fout.flush()
             time.sleep(a.sleep)
     _log(f"호출 {done}회 시도, 남은 판정 {len(need) - done}회 이하")
+
+
+def cmd_resume(a):
+    """끊긴 뒤 이어서 실행하는 한 줄 명령:  python eval_search.py resume
+    Gemini 가 필요한 단계를 캐시에서 이어서 실행(확장 검색어 → 보류 판정 통합 → 청크 판정)하고, 필요한 run 결과가 다 있으면
+    보고서(순서 비교·보류 진단·품질·안정성)를 다시 만든다. 몇 번을 실행해도 안전하다 (끝난 호출은 건너뜀).
+    네트워크가 끊기면 해당 단계가 스스로 멈추므로 연결 후 같은 명령을 다시 실행하면 된다."""
+    import types
+
+    def ns(**kw):
+        d = dict(qa_dir=a.qa_dir, model=a.model, data_dir=a.data_dir, sleep=4)
+        d.update(kw)
+        return types.SimpleNamespace(**d)
+
+    steps = [("확장 검색어 생성", cmd_expand_gen, ns(plan=False, budget=0)),
+             ("보류 판정 통합 호출", cmd_gate_llm, ns(plan=False, budget=0, no_noise=False)),
+             ("청크 판정", cmd_judge, ns(split="dev", configs=None, plan=False, max_calls=0))]
+    for name, fn, args in steps:
+        _log(f"=== {name} ===")
+        fn(args)
+    # 검색 실행 결과: 없거나(안정성셋 변경 전 것이라) 낡은 것만 다시 계산 (형태소 BM25 로드가 필요해 메모리 5GB 이상)
+    wanted = [("stability", c) for c in ("dense", "hybrid_morph", "gen_retrieve_morph", "gen_retrieve_dense",
+                                         "gen_rrf_morph", EXPAND_FIRST)] + \
+             [("offtopic", "hybrid_morph"), ("offtopic", EXPAND_FIRST), ("quality", EXPAND_FIRST)]
+
+    def state(s, c):
+        p = _run_path(s, c)
+        if not p.exists():
+            return "missing"
+        h = _set_hash(s)
+        return "stale" if (h is not None and _read_json(p).get("set_hash") != h) else "ok"
+
+    todo = [(s, c, state(s, c)) for s, c in wanted]
+    todo = [t for t in todo if t[2] != "ok"]
+    bm25 = str(ROOT.parent / "scps" / "bm25_index")
+    stale_stab = [c for s, c, st in todo if s == "stability" and st == "stale"]
+    if stale_stab:
+        _log(f"=== 안정성셋 변경 전 결과 {stale_stab} 다시 계산 ===")
+        cmd_run(ns(set="stability", configs=",".join(stale_stab), force=True, replay_queries="expansions",
+                   bm25_cache=bm25, sleep=0))
+    missing = [(s, c) for s, c, st in todo if st == "missing"]
+    if missing:
+        _log(f"=== 없는 결과 계산 {missing} ===")
+        cmd_run(ns(set=",".join(sorted({s for s, _ in missing})), configs=",".join(sorted({c for _, c in missing})),
+                   force=False, replay_queries="expansions", bm25_cache=bm25, sleep=0))
+    if todo:
+        cmd_judge(ns(split="dev", configs=None, plan=False, max_calls=0))   # 새로 나온 청크 판정 (소량)
+    cfgs = "dense,hybrid_morph,gen_retrieve_dense,gen_retrieve_morph,gen_rrf_morph," + EXPAND_FIRST
+    for name, fn, args in [
+        ("보류 진단", cmd_gate_diag, ns(configs="dense,hybrid_morph,gen_retrieve_morph," + EXPAND_FIRST, fixed_from="dense",
+                                    sweep=[0.50, 0.55, 0.58, 0.60, 0.62, 0.65], no_llm=False, exclude="")),
+        ("보류 기준 비교(512)", cmd_gate_eval, ns(rr_max_len=512, exclude="", no_llm=True)),
+        ("순서 비교", cmd_report_order, ns(current="gen_retrieve_morph", new=EXPAND_FIRST)),
+        ("품질 보고서", cmd_report, ns(set="quality", split="dev", configs=cfgs, ref="gen_retrieve_morph")),
+        ("안정성 보고서", cmd_report, ns(set="stability", split="dev", configs=cfgs, ref="gen_retrieve_morph")),
+        ("판정 신뢰도", cmd_judge_agreement, ns()),
+    ]:
+        _log(f"=== {name} ===")
+        fn(args)
 
 
 def _default_model():
@@ -1891,6 +1999,9 @@ def main(argv=None):
     s.add_argument("--no-llm", action="store_true", help="확장 검색어 생성(Gemini)을 건너뜀. 2단계 판정은 항상 공용 캐시만 읽음")
     s.add_argument("--sleep", type=float, default=2)
 
+    s = sub.add_parser("resume"); common(s)
+    s.add_argument("--data-dir", default=str(ROOT.parent / "scps"))
+
     s = sub.add_parser("report-order"); common(s)
     s.add_argument("--current", default="gen_retrieve_morph")
     s.add_argument("--new", default=EXPAND_FIRST)
@@ -1921,7 +2032,7 @@ def main(argv=None):
      "report": cmd_report, "export-csv": cmd_export_csv, "gate-diag": cmd_gate_diag,
      "gate-eval": cmd_gate_eval, "expand-gen": cmd_expand_gen, "gate-llm": cmd_gate_llm,
      "judge-agreement": cmd_judge_agreement, "mark-gold": cmd_mark_gold, "export-cross": cmd_export_cross,
-     "report-order": cmd_report_order}[a.cmd](a)
+     "report-order": cmd_report_order, "resume": cmd_resume}[a.cmd](a)
 
 
 if __name__ == "__main__":
