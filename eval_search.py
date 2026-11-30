@@ -756,19 +756,23 @@ def report_quality(a):
         lines.append(f"⚠ 판정 안 된 결과(0으로 처리): {unjudged} → `judge` 다시 실행")
     lines += ["", "| 구성 | nDCG@5 | P@5 (≥1) | P@5 (=2) | MRR | Recall@10 (풀 기준) | p50 s | p95 s | 피크 RAM MB |",
               "|---|---|---|---|---|---|---|---|---|"]
+    prov = lambda c: " †잠정" if unjudged[c] else ""
     for c in names:
         cells = [_fmt(*bootstrap_ci(per[c][m])) for m in ("ndcg5", "p5", "p5_strict", "mrr", "recall10")]
         lat = runs[c]["latency"]
-        lines.append(f"| {c} | " + " | ".join(cells) +
+        lines.append(f"| {c}{prov(c)} | " + " | ".join(cells) +
                      f" | {lat['p50']:.3f} | {lat['p95']:.3f} | {runs[c].get('peak_rss_mb')} |")
     ref = a.ref if a.ref in names else names[0]
+    if any(unjudged.values()):
+        lines += ["", "† 잠정치: 아직 판정 안 된 청크를 0점(무관)으로 계산했으므로 실제보다 낮게 나온다. "
+                  + ", ".join(f"{c} {n}개" for c, n in unjudged.items() if n) + " → `judge` 후 다시 계산하면 확정."]
     lines += ["", f"### 쌍체 차이 (구성 − {ref}), 부트스트랩 95% CI", "",
               "| 구성 | ΔnDCG@5 | ΔP@5 | ΔMRR |", "|---|---|---|---|"]
     for c in names:
         if c == ref:
             continue
         cells = [_fmt(*paired_ci(per[c][m], per[ref][m])) for m in ("ndcg5", "p5", "mrr")]
-        lines.append(f"| {c} | " + " | ".join(cells) + " |")
+        lines.append(f"| {c}{prov(c)}{' (기준 구성도 잠정)' if unjudged[ref] else ''} | " + " | ".join(cells) + " |")
     lines += ["", "### q_type별 nDCG@5 (1 객관식 지문 / 2 단답 / 3 서술)", "",
               "| 구성 | " + " | ".join(f"q{t} (n={qtypes.count(t)})" for t in (1, 2, 3)) + " |",
               "|---|---|---|---|"]
@@ -1859,10 +1863,12 @@ def cmd_report_order(a):
     d = paired_ci(pn, pc)
     lines += [f"| **dev 시험 문제형 (100문항)** | | |",
               f"| 보류율 | {1 - dpass[cur]:.1%} | {1 - dpass[new]:.1%} |",
-              f"| nDCG@5 | {f(bootstrap_ci(pc))} | {f(bootstrap_ci(pn))} |",
-              f"| nDCG@5 차이 (확장 먼저 − 현재) | | {f(d)} |"]
+              f"| nDCG@5 | {f(bootstrap_ci(pc))}{' †잠정' if qd['unjudged'][cur] else ''} | "
+              f"{f(bootstrap_ci(pn))}{' †잠정' if qd['unjudged'][new] else ''} |",
+              f"| nDCG@5 차이 (확장 먼저 − 현재) | | {f(d)}{' †잠정' if any(qd['unjudged'].values()) else ''} |"]
     if any(qd["unjudged"].values()):
-        lines.append(f"| ⚠ 판정 안 된 결과 | {qd['unjudged'][cur]} | {qd['unjudged'][new]} (0점 처리 → `judge` 후 다시 실행) |")
+        lines.append(f"| † 판정 안 된 청크 수 | {qd['unjudged'][cur]} | {qd['unjudged'][new]} |")
+        lines.append("| | 판정 안 된 청크는 0점으로 계산해 nDCG가 실제보다 낮게 나온다. `judge`(또는 `resume`) 후 다시 실행하면 확정 | |")
 
     # Gemini 호출 수 (확장+답변 기준, 라우터·진료과 추천 제외)
     def calls(r_gate, expand_all):
