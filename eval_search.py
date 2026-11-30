@@ -688,8 +688,9 @@ def report_quality(a):
     cache = load_judgments(model)
     names = list(runs)
     per = {c: {m: [] for m in ("ndcg5", "p5", "p5_strict", "mrr", "recall10")} for c in names}
-    qtypes, unjudged, no_rel = [], {c: 0 for c in names}, 0
+    qtypes, unjudged, no_rel, qkeys = [], {c: 0 for c in names}, 0, []
     for qkey, _, rec in items:
+        qkeys.append(qkey)
         qh = sha1(rec["question"])
         pool = {}
         for r in runs.values():
@@ -739,8 +740,18 @@ def report_quality(a):
             vals = [v for v, qt in zip(per[c]["ndcg5"], qtypes) if qt == t]
             cells.append(_fmt(*bootstrap_ci(vals)))
         lines.append(f"| {c} | " + " | ".join(cells) + " |")
+    suspect = set(load_gold_suspect())
+    sidx = [i for i, k in enumerate(qkeys) if k in suspect]
+    if sidx:
+        keep = [i for i in range(len(qkeys)) if i not in sidx]
+        lines += ["", f"### gold 의심 질문 제외 시 nDCG@5 (제외 {', '.join(qkeys[i] for i in sidx)})", "",
+                  "| 구성 | 전체 | 제외 후 |", "|---|---|---|"]
+        for c in names:
+            v = per[c]["ndcg5"]
+            lines.append(f"| {c} | {np.mean(v):.3f} | {np.mean([v[i] for i in keep]):.3f} |")
     env = runs[names[0]]["env"]
-    lines += ["", f"측정 환경: {env}  — 지연·RAM은 이 환경 기준 (Colab T4 수치는 별도 측정)"]
+    lines += ["", f"측정 환경: {env}  — 지연·RAM은 이 환경 기준 (Colab T4 수치는 별도 측정)", ""]
+    lines += agreement_report_lines()
     return "\n".join(lines), {"per_query": per, "configs": names}
 
 
@@ -1370,6 +1381,249 @@ def cmd_report(a):
 # ---------------------------------------------------------------------------
 # export-csv: 사람 검수용 판정 표본 (등급별 층화)
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# 판정 신뢰도: Gemini 판정 vs Claude 교차 판정 (사람 검수 대체: 의학 전문 지식 필요)
+#   CSV: human_check_dev.csv (llm_grade + claude_draft 열) / human_check_dev_v2.csv (+ _key.csv 에 llm_grade)
+# ---------------------------------------------------------------------------
+GOLD_SUSPECT_PATH = EVAL_DIR / "gold_suspect.json"
+CHECK_V1 = OUT_DIR / "human_check_dev.csv"
+CHECK_V2 = OUT_DIR / "human_check_dev_v2.csv"
+CHECK_V2_KEY = OUT_DIR / "human_check_dev_v2_key.csv"
+
+
+def load_gold_suspect():
+    """→ {qkey: {"reason", ...}}  gold(정답)가 의심스러운 질문. 키만 저장 (QA 원문은 저장소에 두지 않음)"""
+    d = _read_json(GOLD_SUSPECT_PATH, {"items": []})
+    return {x["qkey"]: x for x in d["items"]}
+
+
+def read_cross_csv(path, key_path=None):
+    """→ [{"no", "qkey", "llm", "other", "group"}]  (claude_draft 가 0/1/2 로 채워진 행만)"""
+    if not Path(path).exists():
+        return []
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.DictReader(f))
+    key = {}
+    if key_path and Path(key_path).exists():
+        with open(key_path, encoding="utf-8-sig", newline="") as f:
+            key = {r["no"]: r for r in csv.DictReader(f)}
+    out = []
+    for r in rows:
+        k = key.get(r["no"], {})
+        g = r.get("llm_grade") or k.get("llm_grade")
+        c = (r.get("claude_draft") or "").strip()
+        if g in (None, "") or c not in ("0", "1", "2"):
+            continue
+        out.append({"no": r["no"], "qkey": r["qkey"], "llm": int(g), "other": int(c),
+                    "group": r.get("source_group") or k.get("source_group") or ""})
+    return out
+
+
+def _kappas(rows):
+    from sklearn.metrics import cohen_kappa_score as ck
+    a, b = [r["llm"] for r in rows], [r["other"] for r in rows]
+    out = {"n": len(rows), "agree": sum(x == y for x, y in zip(a, b))}
+    for name, w in (("kappa", None), ("linear", "linear"), ("quadratic", "quadratic")):
+        out[name] = float(ck(a, b, labels=[0, 1, 2], weights=w))
+    return out
+
+
+def _cluster_ci(rows, metric, n=BOOTSTRAP, seed=SEED):
+    """같은 질문의 행은 묶어서 복원추출 (한 질문에 청크가 둘 이상 있을 수 있음)"""
+    clusters = {}
+    for r in rows:
+        clusters.setdefault(r["qkey"], []).append(r)
+    cl = list(clusters.values())
+    rng = np.random.default_rng(seed)
+    vals = []
+    for _ in range(n):
+        pick = [cl[i] for i in rng.integers(0, len(cl), len(cl))]
+        v = metric([r for c in pick for r in c])
+        if v == v:  # NaN 제외 (한쪽 판정이 전부 같은 값이면 κ가 정의되지 않음)
+            vals.append(v)
+    return float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5))
+
+
+def agreement_section(rows, title, suspect=()):
+    """Gemini(llm) vs Claude(other) 일치도 → markdown 줄 목록"""
+    if not rows:
+        return []
+    L = [f"### {title}", ""]
+
+    def block(rs, tag):
+        k = _kappas(rs)
+        lin = _cluster_ci(rs, lambda x: _kappas(x)["linear"])
+        quad = _cluster_ci(rs, lambda x: _kappas(x)["quadratic"])
+        rel = sum((r["llm"] >= 1) == (r["other"] >= 1) for r in rs)
+        core = sum((r["llm"] == 2) == (r["other"] == 2) for r in rs)
+        more_g = sum(r["llm"] > r["other"] for r in rs)
+        more_c = sum(r["llm"] < r["other"] for r in rs)
+        nq = len({r["qkey"] for r in rs})
+        out = [f"**{tag}** — {k['n']}건, 질문 {nq}개", "",
+               "| 지표 | 값 | 95% CI (질문 단위 부트스트랩) |", "|---|---|---|",
+               f"| 등급 일치율 | {k['agree']}/{k['n']} = {k['agree'] / k['n']:.1%} | |",
+               f"| 단순 κ | {k['kappa']:.3f} | |",
+               f"| **가중 κ (선형)** | **{k['linear']:.3f}** | [{lin[0]:.3f}, {lin[1]:.3f}] |",
+               f"| 가중 κ (제곱) | {k['quadratic']:.3f} | [{quad[0]:.3f}, {quad[1]:.3f}] |",
+               f"| 관련 여부(≥1) 일치 | {rel}/{k['n']} = {rel / k['n']:.1%} | |",
+               f"| 핵심 여부(=2) 일치 | {core}/{k['n']} = {core / k['n']:.1%} | |", "",
+               f"어긋난 {k['n'] - k['agree']}건 중 Gemini가 더 후함 {more_g}건, Claude가 더 후함 {more_c}건", "",
+               "혼동행렬 (행 = Gemini, 열 = Claude)", "", "| | Claude 0 | Claude 1 | Claude 2 |", "|---|---|---|---|"]
+        for g in (0, 1, 2):
+            out.append(f"| Gemini {g} | " + " | ".join(str(sum(r["llm"] == g and r["other"] == c for r in rs))
+                                                      for c in (0, 1, 2)) + " |")
+        return out + [""]
+
+    L += block(rows, "전체")
+    sus = [r for r in rows if r["qkey"] in suspect]
+    if sus:
+        L += block([r for r in rows if r["qkey"] not in suspect],
+                   f"gold 의심 질문 제외 ({', '.join(sorted({r['qkey'] for r in sus}))} · {len(sus)}건 뺌)")
+    groups = sorted({r["group"] for r in rows if r["group"]})
+    if len(groups) > 1:
+        L += ["구성 출처별 일치 (Gemini 확장 구성에서만 나온 청크에서 Gemini 판정이 더 후한지 보려는 것):", "",
+              "| 출처 | 건수 | 일치율 | 가중 κ (선형) | Gemini가 더 후함 | Claude가 더 후함 |", "|---|---|---|---|---|---|"]
+        for gname in groups:
+            rs = [r for r in rows if r["group"] == gname]
+            k = _kappas(rs)
+            L.append(f"| {gname} | {k['n']} | {k['agree'] / k['n']:.1%} | {k['linear']:.3f} | "
+                     f"{sum(r['llm'] > r['other'] for r in rs)} | {sum(r['llm'] < r['other'] for r in rs)} |")
+        L.append("")
+    L.append("※ Claude 판정은 사람 정답이 아니라 다른 계열 모델의 교차 판정이다. 표본이 작아 CI가 넓다.")
+    return L + [""]
+
+
+def agreement_report_lines():
+    suspect = set(load_gold_suspect())
+    L = []
+    L += agreement_section(read_cross_csv(CHECK_V1), "판정 신뢰도 ① human_check_dev.csv — Gemini vs Claude 교차 판정", suspect)
+    L += agreement_section(read_cross_csv(CHECK_V2, CHECK_V2_KEY),
+                           "판정 신뢰도 ② human_check_dev_v2.csv (구성 출처 층화) — Gemini vs Claude 교차 판정", suspect)
+    return L
+
+
+def cmd_judge_agreement(a):
+    L = ["## 판정 신뢰도 (Gemini 판정 vs Claude 교차 판정)", ""] + agreement_report_lines()
+    text = "\n".join(L)
+    print(text)
+    (OUT_DIR / "report_judge_agreement.md").write_text(text + "\n", encoding="utf-8")
+    _log(f"저장: {OUT_DIR / 'report_judge_agreement.md'}")
+
+
+def cmd_mark_gold(a):
+    """gold 의심 질문 등록: eval/gold_suspect.json (키·사유만). CSV 의 해당 행 memo 앞에 [gold 의심] 표시."""
+    d = _read_json(GOLD_SUSPECT_PATH, {"note": "gold(정답)가 의심스러운 질문 키. QA 원문은 저장하지 않음", "items": []})
+    if not any(x["qkey"] == a.qkey for x in d["items"]):
+        d["items"].append({"qkey": a.qkey, "reason": a.reason, "marked": datetime.now().strftime("%Y-%m-%d")})
+        _write_json(GOLD_SUSPECT_PATH, d)
+    for path in (CHECK_V1, CHECK_V2):
+        if not Path(path).exists():
+            continue
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            rd = csv.DictReader(f)
+            fields, rows = rd.fieldnames, list(rd)
+        n = 0
+        for r in rows:
+            if r["qkey"] == a.qkey and "[gold 의심]" not in (r.get("memo") or ""):
+                r["memo"] = ("[gold 의심] " + (r.get("memo") or "")).strip()
+                n += 1
+        if n:
+            with open(path, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=fields)
+                w.writeheader()
+                w.writerows(rows)
+        _log(f"{Path(path).name}: {a.qkey} {n}행에 [gold 의심] 표시")
+    _log(f"등록 완료 → {GOLD_SUSPECT_PATH}")
+
+
+# ---------------------------------------------------------------------------
+# export-cross: 다음 교차 판정용 표본 (구성 출처 열, Gemini 구성에서만 나온 청크 절반 이상, 질문 중복 없음)
+#   · Gemini 구성 = 이름이 gen_ 로 시작하는 구성(확장 검색어를 쓰는 경로). 그 구성의 상위 5개에 들고
+#     Gemini 를 쓰지 않는 구성(dense/bm25/hybrid 류)의 상위 10에는 없는 청크 = 'gemini_only'
+#   · llm_grade 는 CSV 에 넣지 않고 _key.csv 에 따로 둔다 (Claude 가 Gemini 판정을 보고 따라가지 않게)
+#   · 이전 표본(v1)에 쓴 (질문, 청크) 쌍과 gold 의심 질문은 제외, 가능하면 v1 에 없던 질문만 사용
+# ---------------------------------------------------------------------------
+def cmd_export_cross(a):
+    model = a.model or _default_model()
+    items = {k: rec for k, _, rec in load_split("dev", a.qa_dir)}
+    cache = load_judgments(model)
+    runs = load_runs("quality")
+    suspect = set(load_gold_suspect())
+    texts, src = {}, {}
+    for cfg, r in runs.items():
+        gem = cfg.startswith("gen_")
+        for qkey, lst in r["results"].items():
+            if qkey not in items:
+                continue
+            for c in lst[:K_EVAL]:
+                if c["h"] in r["texts"]:
+                    texts[c["h"]] = r["texts"][c["h"]]
+                src.setdefault((qkey, c["h"]), {"gem": set(), "other": set()})["gem" if gem else "other"].add(cfg)
+    used_pairs, used_q = set(), set()
+    if CHECK_V1.exists():
+        with open(CHECK_V1, encoding="utf-8-sig", newline="") as f:
+            for r in csv.DictReader(f):
+                used_pairs.add((r["qkey"], sha1(r["chunk_text"])))
+                used_q.add(r["qkey"])
+    cand = {"gemini_only": {}, "other": {}}  # 그룹 → 등급 → {qkey: [h...]}
+    for (qkey, h), e in src.items():
+        if qkey in suspect or (qkey, h) in used_pairs or h not in texts:
+            continue
+        g = cache.get((sha1(items[qkey]["question"]), h))
+        if g is None:
+            continue
+        grp = "gemini_only" if (e["gem"] and not e["other"]) else "other"
+        cand[grp].setdefault(g, {}).setdefault(qkey, []).append(h)
+    rng = random.Random(SEED)
+    chosen, taken = [], set()
+
+    def take(grp, grade, prefer_new):
+        pool = sorted(q for q in cand[grp].get(grade, {}) if q not in taken)
+        new = [q for q in pool if q not in used_q]
+        pool = new if (prefer_new and new) else pool
+        if not pool:
+            return False
+        q = rng.choice(pool)
+        h = rng.choice(sorted(cand[grp][grade][q]))
+        taken.add(q)
+        chosen.append((q, h, grp, grade))
+        return True
+
+    n_gem = a.gemini_only
+    plan = [("gemini_only", n_gem), ("other", a.n - n_gem)]
+    for grp, total in plan:
+        share = [total // 3 + (1 if i < total % 3 else 0) for i in range(3)]   # 등급 2/1/0 에 고르게
+        want = dict(zip((2, 1, 0), share))
+        got = 0
+        for grade in (2, 1, 0):
+            for _ in range(want[grade]):
+                got += take(grp, grade, prefer_new=True)
+        while got < total:                                   # 모자라면 다른 등급으로 채움
+            if not any(take(grp, g, prefer_new=True) for g in (2, 1, 0)):
+                break
+            got += 1
+    if len(chosen) < a.n:
+        raise ValueError(f"조건을 만족하는 표본이 {len(chosen)}건뿐 (필요 {a.n})")
+    rng.shuffle(chosen)
+    with open(CHECK_V2, "w", encoding="utf-8-sig", newline="") as f, \
+            open(CHECK_V2_KEY, "w", encoding="utf-8-sig", newline="") as fk:
+        w, wk = csv.writer(f), csv.writer(fk)
+        w.writerow(["no", "qkey", "question", "gold_answer", "config_source", "source_group",
+                    "chunk_text", "claude_draft", "human_grade(0/1/2)", "memo"])
+        wk.writerow(["no", "qkey", "chunk_sha1", "llm_grade", "source_group"])
+        for n, (q, h, grp, grade) in enumerate(chosen, 1):
+            e = src[(q, h)]
+            source = ", ".join(sorted(e["gem"] | e["other"]))
+            w.writerow([n, q, items[q]["question"], items[q]["answer"], source, grp, texts[h], "", "", ""])
+            wk.writerow([n, q, h, grade, grp])
+    from collections import Counter
+    c = Counter((g, gr) for _, _, g, gr in chosen)
+    _log(f"{len(chosen)}건 (질문 {len({q for q, *_ in chosen})}개, v1에 없던 질문 {sum(q not in used_q for q, *_ in chosen)}개) → {CHECK_V2}")
+    for g in ("gemini_only", "other"):
+        _log(f"  {g}: " + ", ".join(f"등급{gr} {c[(g, gr)]}건" for gr in (2, 1, 0)))
+    _log(f"  Gemini 판정은 {CHECK_V2_KEY} 에 따로 저장 (Claude 판정 때 보여주지 마세요)")
+
+
 def cmd_export_csv(a):
     items = {k: rec for k, _, rec in load_split(a.split, a.qa_dir)}
     model = a.model or _default_model()
@@ -1460,6 +1714,15 @@ def main(argv=None):
     s.add_argument("--no-llm", action="store_true", help="확장 검색어 생성(Gemini)을 건너뜀. 2단계 판정은 항상 공용 캐시만 읽음")
     s.add_argument("--sleep", type=float, default=2)
 
+    s = sub.add_parser("judge-agreement"); common(s, qa=False, model=False)
+
+    s = sub.add_parser("mark-gold"); common(s, qa=False, model=False)
+    s.add_argument("qkey"); s.add_argument("--reason", required=True)
+
+    s = sub.add_parser("export-cross"); common(s)
+    s.add_argument("--n", type=int, default=40)
+    s.add_argument("--gemini-only", type=int, default=24, help="Gemini 구성에서만 나온 청크 수 (n의 절반 이상)")
+
     s = sub.add_parser("expand-gen"); common(s)
     s.add_argument("--plan", action="store_true", help="필요한 Gemini 호출 수만 세고 종료")
     s.add_argument("--budget", type=int, default=0, help="Gemini 호출 예산 (0 = 제한 없음)")
@@ -1475,7 +1738,8 @@ def main(argv=None):
     a = p.parse_args(argv)
     {"sample": cmd_sample, "stability-gen": cmd_stability_gen, "run": cmd_run, "judge": cmd_judge,
      "report": cmd_report, "export-csv": cmd_export_csv, "gate-diag": cmd_gate_diag,
-     "gate-eval": cmd_gate_eval, "expand-gen": cmd_expand_gen, "gate-llm": cmd_gate_llm}[a.cmd](a)
+     "gate-eval": cmd_gate_eval, "expand-gen": cmd_expand_gen, "gate-llm": cmd_gate_llm,
+     "judge-agreement": cmd_judge_agreement, "mark-gold": cmd_mark_gold, "export-cross": cmd_export_cross}[a.cmd](a)
 
 
 if __name__ == "__main__":
