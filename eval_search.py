@@ -316,6 +316,43 @@ CONFIGS = {
 MERGE = {"gen_rrf_morph": "rrf", "gen_rerank_morph": "rerank"}
 MERGE_DEPTH = 10
 
+# 순서 비교용 평가 구성 (서비스 코드는 그대로): 확장 → 검색 → 보류 판정.
+#   서비스(generate._retrieve/answer): 원 질문 max cos로 보류를 먼저 정하고, 통과한 질의만 Gemini 확장.
+#   이 구성: 모든 질의를 먼저 확장하고(확장 검색어는 expand-gen 캐시), 원 질문+확장 검색어로 검색한 청크를
+#   코사인순으로 합친 뒤, 합친 상위 5개의 최고 코사인으로 보류를 판정한다.
+EXPAND_FIRST = "gen_expandfirst_morph"
+CONFIGS[EXPAND_FIRST] = ({"mode": "hybrid"}, "morph")
+
+
+def _expansions_path(model):
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", model)
+    return OUT_DIR / f"expansions_{safe}.json"
+
+
+def load_expansions(model):
+    """→ {sha1(질문): [원 질문, ko, en]}  (확장이 없으면 [원 질문]). gen_retrieve_morph run에 저장된 것도 포함"""
+    exp = _read_json(_expansions_path(model), {})
+    for s in ("quality", "stability"):
+        p = _run_path(s, "gen_retrieve_morph")
+        if p.exists():
+            for qs in _read_json(p)["queries_used"].values():
+                if len(qs) > 1:
+                    exp.setdefault(sha1(qs[0]), qs)
+    return exp
+
+
+def _expand_first_retrieve(search, queries, kwargs, k=K_MAIN):
+    """queries = [원 질문, 확장...] → (청크 k개, 합친 상위 k개의 최고 코사인)
+    합치는 방식은 generate._retrieve와 같음 (같은 청크는 최고 코사인, 코사인순)."""
+    merged = {}
+    for qq in queries:
+        for c in search.search(qq, k=k, **kwargs):
+            key = c["id"]
+            if key not in merged or c["score"] > merged[key]["score"]:
+                merged[key] = dict(c, query=qq)
+    best = sorted(merged.values(), key=lambda c: (-c["score"], c["id"]))[:k]
+    return best, max((c["score"] for c in best), default=0.0)
+
 
 def _merge_retrieve(search, q, queries, kwargs, strategy, ce=None, k=K_MAIN):
     lists = [search.search(qq, k=MERGE_DEPTH, **kwargs) for qq in queries]
@@ -368,6 +405,20 @@ def cmd_run(a):
     if len(toks) > 1:
         raise ValueError(f"토크나이저가 다른 구성이 섞임 {toks} → run을 나눠 실행")
     tok = toks.pop() if toks else None
+    exp_all = None
+    if EXPAND_FIRST in todo:  # 무거운 로드 전에 확장 검색어가 다 있는지 확인
+        exp_all = load_expansions(_default_model())
+        miss = set()
+        for s in sets:
+            if s == "quality":
+                dev = set(_read_json(QUESTIONS_PATH)["dev"])
+                its = [it for it in load_split("all", a.qa_dir) if it[0] in dev]
+            else:
+                its = load_stability()
+            miss |= {q for _, q, _ in its if sha1(q) not in exp_all}
+        if miss:
+            raise ValueError(f"{EXPAND_FIRST}: 확장 검색어가 없는 질의 {len(miss)}개 → "
+                             f"먼저 `expand-gen` 실행 (Gemini 한도가 풀린 뒤)")
     t0 = time.time()
     search.load(a.data_dir, bm25_cache=a.bm25_cache, use_bm25=tok is not None,
                 bm25_tokenizer=tok or None)
@@ -416,6 +467,10 @@ def cmd_run(a):
                 qs = list(saved) if (saved and top >= min_score) else [q]
                 chunks = _merge_retrieve(search, q, qs, kwargs, MERGE[cfg], ce)
                 queries_used[qkey] = qs
+            elif cfg == EXPAND_FIRST:
+                qs = list(exp_all[sha1(q)])
+                chunks, top = _expand_first_retrieve(search, qs, kwargs)
+                queries_used[qkey] = qs
             elif _is_gen(cfg):
                 if replay:
                     saved = replay[set_name].get(qkey)
@@ -427,7 +482,7 @@ def cmd_run(a):
                 chunks = search.search(q, k=K_EVAL, **kwargs)
                 top = max((c["score"] for c in chunks[:K_MAIN]), default=0.0)
             lat[qkey] = time.perf_counter() - t
-            if _is_gen(cfg) and len(qs) > 1 and not replay:
+            if _is_gen(cfg) and cfg != EXPAND_FIRST and len(qs) > 1 and not replay:
                 time.sleep(a.sleep)  # Gemini 호출 간격 (지연 측정에는 넣지 않음)
             gate[qkey] = {"top": round(float(top), 4), "insufficient": bool(top < min_score)}
             results[qkey] = []
@@ -520,8 +575,7 @@ def _judge_one(gen, rec, docs):
 
 
 def cmd_judge(a):
-    gen = setup_gemini(a.model)
-    model = gen.MODEL
+    model = a.model or _default_model()
     items = load_split(a.split, a.qa_dir)
     runs = load_runs("quality", a.configs.split(",") if a.configs else None)
     texts = {}
@@ -530,6 +584,16 @@ def cmd_judge(a):
     cache = load_judgments(model)
     cpath = _judge_cache_path(model)
     cpath.parent.mkdir(parents=True, exist_ok=True)
+    pending = 0
+    for qkey, _, rec in items:
+        qh = sha1(rec["question"])
+        pool = {c["h"] for r in runs.values() for c in r["results"].get(qkey, [])[:K_EVAL]}
+        pending += any((qh, h) not in cache for h in pool)
+    _log(f"판정 필요 질문 {pending}개 (질문당 Gemini 1회, 누락 시 1회 더) → 최소 {pending}회")
+    if a.plan or not pending:
+        return
+    gen = setup_gemini(a.model)
+    model = gen.MODEL
     calls = 0
     for n, (qkey, _, rec) in enumerate(items, 1):
         qh = sha1(rec["question"])
@@ -541,10 +605,20 @@ def cmd_judge(a):
         missing = [h for h in pool if (qh, h) not in cache]
         if not missing:
             continue
+        if a.max_calls and calls >= a.max_calls:
+            _log(f"예산 {a.max_calls}회 소진 → 남은 질문은 다음에")
+            break
         random.Random(f"{SEED}:{qkey}").shuffle(missing)  # 순서 편향·구성 정보 제거
         for attempt in range(2):
             docs = [(h, texts[h]) for h in missing]
-            got = _judge_one(gen, rec, docs)
+            try:
+                got = _judge_one(gen, rec, docs)
+            except Exception as e:
+                if _is_daily_limit(e):
+                    _log("Gemini 일일 한도 초과 → 중단 (판정 캐시는 유지, 다음에 이어서)")
+                    _log(f"완료: 호출 {calls}회")
+                    return
+                raise
             calls += 1
             with open(cpath, "a", encoding="utf-8") as f:
                 for h, g in got.items():
@@ -891,27 +965,58 @@ def _best_threshold(pos, neg):
     return best[1]
 
 
-def cmd_gate_eval(a):
-    import search
+GATE_SETS_PATH = OUT_DIR / "gate_sets.json"
 
-    # ---- 질의 모으기
+
+def _gate_sets(a):
+    """gate-eval / gate-llm / expand-gen 공통 질의 집합.
+    양성 = dev 질문 중 풀에 관련 청크(≥1)가 있는 것. 판정이 늘어도 집합이 흔들리지 않게 처음 계산한 키를 고정 저장한다.
+    → pos_q, neg_q [(text, kind)], stab [(gid, [base, variants...])], all_q, no_rel"""
     items = load_split("dev", a.qa_dir)
-    model_j = _default_model()
-    judg = load_judgments(model_j)
-    qruns = load_runs("quality")
-    pos_q, no_rel = [], 0
-    for qkey, q, rec in items:
-        qh = sha1(rec["question"])
-        hs = {c["h"] for r in qruns.values() for c in r["results"].get(qkey, [])[:K_EVAL]}
-        if any((judg.get((qh, h)) or 0) >= 1 for h in hs):
-            pos_q.append(q)
-        else:
-            no_rel += 1
-    off = _read_json(OFFTOPIC_PATH)["items"]
-    neg_q = [(x["text"], x["kind"]) for x in off]
+    pinned = _read_json(GATE_SETS_PATH)
+    if pinned is None:
+        judg = load_judgments(_default_model())
+        qruns = load_runs("quality")
+        keys = []
+        for qkey, q, rec in items:
+            qh = sha1(rec["question"])
+            hs = {c["h"] for r in qruns.values() for c in r["results"].get(qkey, [])[:K_EVAL]}
+            if any((judg.get((qh, h)) or 0) >= 1 for h in hs):
+                keys.append(qkey)
+        pinned = {"created": datetime.now().isoformat(timespec="seconds"), "pos_keys": keys,
+                  "note": "dev 중 관련 청크가 있는 질문 키 (처음 계산한 값 고정)"}
+        _write_json(GATE_SETS_PATH, pinned)
+    pk = set(pinned["pos_keys"])
+    pos_q = [q for k, q, _ in items if k in pk]
+    no_rel = len(items) - len(pos_q)
+    neg_q = [(x["text"], x["kind"]) for x in _read_json(OFFTOPIC_PATH)["items"]]
     st = _read_json(STABILITY_PATH)
     stab = [(g["gid"], [g["base"]] + g["variants"]) for g in st["groups"]]
     all_q = list(dict.fromkeys(pos_q + [t for t, _ in neg_q] + [t for _, ts in stab for t in ts]))
+    return pos_q, neg_q, stab, all_q, no_rel
+
+
+def _chunk_set_hash(texts):
+    return sha1("|".join(sha1(t) for t in texts))
+
+
+def _gate_llm_cache(model):
+    """공용 Gemini 보류 판정 캐시 (gate-diag·gate-eval·gate-llm이 같은 파일): {(질문 해시, 청크 집합 해시, 반복 번호): 보류 여부}"""
+    cache, p = {}, _gate_llm_path(model)
+    if p.exists():
+        with open(p, encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    d = json.loads(line)
+                    cache[(d["qh"], d["fh"], d["rep"])] = d["insufficient"]
+    return cache
+
+
+def cmd_gate_eval(a):
+    import search
+
+    model_j = _default_model()
+    pos_q, neg_q, stab, all_q, no_rel = _gate_sets(a)
 
     # ---- 특징 계산 (캐시). 리랭커 점수는 max_length별로 따로 저장 ("rr" = 512, "rr768", "rr1024")
     feat_path = OUT_DIR / "gate_features.json"
@@ -998,36 +1103,20 @@ def cmd_gate_eval(a):
     lo, hi = float(np.percentile(pos_s, 5)), float(np.percentile(neg_s, 95))
     if lo > hi:
         lo, hi = hi, lo
-    llm_path = OUT_DIR / f"gate_eval_llm_{model_j}.jsonl"
-    llm = {}
-    if llm_path.exists():
-        with open(llm_path, encoding="utf-8") as f:
-            for line in f:
-                d = json.loads(line)
-                llm[d["qh"]] = d["insufficient"]
+    # 가운데 구간 판정은 공용 캐시(gate-llm이 채움)에서 읽는다: 키 = (질문, 그 질문 dense top-5 청크 집합, 0)
     mid = [q for q in all_q if lo <= score(q, "maxcos") < hi]
-    need = [q for q in mid if sha1(q) not in llm]
-    _log(f"2단계 가운데 구간 [{lo:.3f}, {hi:.3f}): {len(mid)}개 질의, Gemini 판정 필요 {len(need)}개")
-    if need and not a.no_llm:
-        ensure_search()
-        gen = setup_gemini(a.model)
-        with open(llm_path, "a", encoding="utf-8") as fout:
-            for q in need:
-                f = feats[sha1(q)]
-                chunks = [{"text": search._texts[i], "src": search._meta["src"][i]} for i in f["ids"][:K_MAIN]]
-                try:
-                    text = gen._call(f"[자료]\n{gen._format_chunks(chunks)}\n\n[질문]\n{q}", gen.SYS_RAG)
-                except Exception as e:
-                    if "per day" in str(e) or "PerDay" in str(e):
-                        _log("Gemini 일일 한도 초과 → 남은 판정은 '대기'로 두고 계속")
-                        break
-                    raise
-                ins = gen.INSUFFICIENT.rstrip(".") in text
-                llm[sha1(q)] = ins
-                fout.write(json.dumps({"qh": sha1(q), "insufficient": ins, "answer": text},
-                                      ensure_ascii=False) + "\n")
-                fout.flush()
-                time.sleep(a.sleep)
+    llm_cache = _gate_llm_cache(model_j)
+    llm = {}
+    if mid and llm_cache:
+        texts_all, _ = search._load_chunks(os.path.join(a.data_dir, "chunks.jsonl.gz"))
+        for q in mid:
+            ids = feats[sha1(q)]["ids"][:K_MAIN]
+            k_ = (sha1(q), _chunk_set_hash([texts_all[i] for i in ids]), 0)
+            if k_ in llm_cache:
+                llm[sha1(q)] = llm_cache[k_]
+        del texts_all
+    _log(f"2단계 가운데 구간 [{lo:.3f}, {hi:.3f}): {len(mid)}개 질의, Gemini 판정 {len(llm)}개 있음, "
+         f"{len(mid) - len(llm)}개 대기 (남은 판정은 `gate-llm`으로)")
 
     # ---- 후보별 판정 함수: q → True(보류) / False(답변) / None(대기)
     rr_t = _best_threshold([score(q, "rerank") for q in pos_q], [score(t, "rerank") for t, _ in neg_q])
@@ -1112,6 +1201,147 @@ def cmd_gate_eval(a):
     out = OUT_DIR / f"report_gate_eval_rr{a.rr_max_len}.md"
     out.write_text(text + "\n", encoding="utf-8")
     _log(f"저장: {out}")
+
+
+def _is_daily_limit(e):
+    s = str(e).lower()
+    return "per day" in s or "perday" in s
+
+
+# ---------------------------------------------------------------------------
+# expand-gen: 확장 검색어(ko/en)를 모든 평가 질의에 대해 만들어 캐시 (재개 가능)
+#   대상 = gate 질의 집합(양성·무관·안정성셋) + dev 100문항.  이미 있는 것(gen_retrieve_morph run 포함)은 건너뜀.
+#   용도: ① xcos 기준(원 질문+확장 검색어 max cos) ② 확장→검색→보류 순서 구성(gen_expandfirst_morph)
+# ---------------------------------------------------------------------------
+def cmd_expand_gen(a):
+    pos_q, neg_q, stab, all_q, _ = _gate_sets(a)
+    dev_all = [q for _, q, _ in load_split("dev", a.qa_dir)]
+    qs = list(dict.fromkeys(all_q + dev_all))
+    model = _default_model()
+    exp = load_expansions(model)
+    need = [q for q in qs if sha1(q) not in exp]
+    grp = {"dev": set(dev_all), "무관": {t for t, _ in neg_q}, "안정성셋": {t for _, ts in stab for t in ts}}
+    _log(f"확장 검색어: 전체 {len(qs)}개 질의 중 캐시에 있음 {len(qs) - len(need)}개, 필요 {len(need)}개 "
+         + "(" + ", ".join(f"{k} {sum(q in v for q in need)}" for k, v in grp.items()) + ")  → Gemini 호출 {0}회".format(len(need)))
+    if a.plan or not need:
+        return
+    gen = setup_gemini(a.model)
+    path = _expansions_path(gen.MODEL)
+    calls = fails = 0
+    for q in need:
+        if a.budget and calls >= a.budget:
+            _log(f"예산 {a.budget}회 소진 → 남은 {len(need) - calls}개는 다음에")
+            break
+        calls += 1
+        try:
+            raw = gen._call(q, gen.SYS_QUERY, retries=2, json_mode=True)
+            d = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+        except Exception as e:
+            if _is_daily_limit(e):
+                _log("Gemini 일일 한도 초과 → 중단 (캐시에 저장된 만큼은 유지, 다음에 이어서)")
+                break
+            fails += 1
+            _log(f"  실패 {fails}: {str(e)[:70]}")
+            if fails >= 3:
+                _log("연속 3회 실패 → 중단")
+                break
+            continue
+        fails = 0
+        out = [q]
+        for key in ("ko", "en"):
+            v = str(d.get(key) or "").strip()
+            if v and v not in out:
+                out.append(v)
+        exp[sha1(q)] = out
+        if calls % 10 == 0:
+            _write_json(path, exp)
+        time.sleep(a.sleep)
+    _write_json(path, exp)
+    left = [q for q in qs if sha1(q) not in exp]
+    _log(f"호출 {calls}회, 남은 질의 {len(left)}개 → {path}")
+
+
+# ---------------------------------------------------------------------------
+# gate-llm: 'Gemini가 보류하는가' 호출을 한 번에 모아 실행 (gate-diag 와 gate-eval 2단계가 공유)
+#   키 = (질문, 청크 집합, 반복 번호). 같은 키는 한 번만 호출하고 공용 캐시(gate_llm_<모델>.jsonl)에 저장.
+#   ① 2단계 가운데 구간: 질의마다 '자기 dense top-5 청크'로 호출 (gate-eval이 읽음)
+#   ② 안정성셋: 그룹의 기준문 dense top-5 청크를 고정하고 변형 4개 모두 같은 청크로 호출 (gate-diag --fixed-from dense가 읽음)
+#   ③ 노이즈: 기준문을 같은 입력으로 한 번 더 (--no-noise 로 제외)
+#   기준문 호출은 ①과 ②가 겹치므로 한 번만 센다. 서비스의 RAG 답변 프롬프트(SYS_RAG)를 그대로 사용.
+# ---------------------------------------------------------------------------
+def cmd_gate_llm(a):
+    import search
+
+    pos_q, neg_q, stab, all_q, _ = _gate_sets(a)
+    feats = _read_json(OUT_DIR / "gate_features.json")
+    model = _default_model()
+    texts, meta = search._load_chunks(os.path.join(a.data_dir, "chunks.jsonl.gz"))
+
+    def own_chunks(q):
+        return [{"text": texts[i], "src": meta["src"][i]} for i in feats[sha1(q)]["ids"][:K_MAIN]]
+
+    def mx(q):
+        return max(feats[sha1(q)]["cos"][:K_MAIN])
+
+    lo = float(np.percentile([mx(q) for q in pos_q], 5))
+    hi = float(np.percentile([mx(t) for t, _ in neg_q], 95))
+    if lo > hi:
+        lo, hi = hi, lo
+    calls = {}
+
+    def add(q, chunks, rep, tag):
+        k = (sha1(q), _chunk_set_hash([c["text"] for c in chunks]), rep)
+        calls.setdefault(k, {"q": q, "chunks": chunks, "tags": set()})["tags"].add(tag)
+
+    for q in all_q:
+        if lo <= mx(q) < hi:
+            add(q, own_chunks(q), 0, "2stage")
+    for gid, ts in stab:
+        base_chunks = own_chunks(ts[0])
+        for q in ts:
+            add(q, base_chunks, 0, "diag")
+        if not a.no_noise:
+            add(ts[0], base_chunks, 1, "noise")
+    cache = _gate_llm_cache(model)
+    n_by = lambda t: sum(t in c["tags"] for c in calls.values())
+    both = sum({"2stage", "diag"} <= c["tags"] for c in calls.values())
+    need = [k for k in calls if k not in cache]
+    sep = n_by("2stage") + n_by("diag") + n_by("noise")
+    _log(f"2단계 가운데 구간 [{lo:.3f}, {hi:.3f}) 질의 {n_by('2stage')}개 / 변형 판정 {n_by('diag')}개 / 노이즈 {n_by('noise')}개")
+    _log(f"따로 돌리면 {sep}회 → 겹침 {both}회 제거 → 합치면 {len(calls)}회, 캐시에 이미 있음 {len(calls) - len(need)}회, "
+         f"남은 호출 {len(need)}회")
+    if a.plan or not need:
+        return
+    order = sorted(need, key=lambda k: (-len(calls[k]["tags"]), "noise" in calls[k]["tags"],
+                                        "2stage" not in calls[k]["tags"]))
+    gen = setup_gemini(a.model)
+    done = fails = 0
+    with open(_gate_llm_path(gen.MODEL), "a", encoding="utf-8") as fout:
+        for k in order:
+            if a.budget and done >= a.budget:
+                _log(f"예산 {a.budget}회 소진 → 남은 {len(order) - done}회는 다음에")
+                break
+            c = calls[k]
+            done += 1
+            try:
+                text = gen._call(f"[자료]\n{gen._format_chunks(c['chunks'])}\n\n[질문]\n{c['q']}", gen.SYS_RAG, retries=2)
+            except Exception as e:
+                if _is_daily_limit(e):
+                    _log("Gemini 일일 한도 초과 → 중단 (재개 가능)")
+                    break
+                fails += 1
+                _log(f"  실패 {fails}: {str(e)[:70]}")
+                if fails >= 3:
+                    _log("연속 3회 실패 → 중단")
+                    break
+                continue
+            fails = 0
+            ins = gen.INSUFFICIENT.rstrip(".") in text
+            fout.write(json.dumps({"qh": k[0], "fh": k[1], "rep": k[2], "insufficient": ins,
+                                   "tags": sorted(c["tags"]), "answer": text}, ensure_ascii=False) + "\n")
+            fout.flush()
+            time.sleep(a.sleep)
+    _log(f"호출 {done}회 시도, 남은 판정 {len(need) - done}회 이하")
 
 
 def _default_model():
@@ -1202,6 +1432,8 @@ def main(argv=None):
     s.add_argument("--split", choices=["dev", "test", "all"], default="dev")
     s.add_argument("--configs", default=None, help="풀에 넣을 구성 (기본: 저장된 전부)")
     s.add_argument("--sleep", type=float, default=4)
+    s.add_argument("--plan", action="store_true", help="필요한 Gemini 호출 수만 세고 종료")
+    s.add_argument("--max-calls", type=int, default=0, help="Gemini 호출 예산 (0 = 제한 없음)")
 
     s = sub.add_parser("report"); common(s)
     s.add_argument("--set", choices=["quality", "stability"], default="quality")
@@ -1225,13 +1457,25 @@ def main(argv=None):
     s.add_argument("--data-dir", required=True)
     s.add_argument("--rr-max-len", type=int, default=512)
     s.add_argument("--exclude", default="12,23,31,39")
-    s.add_argument("--no-llm", action="store_true", help="2단계 가운데 구간의 Gemini 판정을 건너뜀 ('대기'로 표시)")
+    s.add_argument("--no-llm", action="store_true", help="확장 검색어 생성(Gemini)을 건너뜀. 2단계 판정은 항상 공용 캐시만 읽음")
+    s.add_argument("--sleep", type=float, default=2)
+
+    s = sub.add_parser("expand-gen"); common(s)
+    s.add_argument("--plan", action="store_true", help="필요한 Gemini 호출 수만 세고 종료")
+    s.add_argument("--budget", type=int, default=0, help="Gemini 호출 예산 (0 = 제한 없음)")
+    s.add_argument("--sleep", type=float, default=2)
+
+    s = sub.add_parser("gate-llm"); common(s)
+    s.add_argument("--data-dir", required=True)
+    s.add_argument("--plan", action="store_true", help="필요한 Gemini 호출 수만 세고 종료")
+    s.add_argument("--budget", type=int, default=0, help="Gemini 호출 예산 (0 = 제한 없음)")
+    s.add_argument("--no-noise", action="store_true", help="같은 입력 2회 호출(노이즈) 제외")
     s.add_argument("--sleep", type=float, default=2)
 
     a = p.parse_args(argv)
     {"sample": cmd_sample, "stability-gen": cmd_stability_gen, "run": cmd_run, "judge": cmd_judge,
      "report": cmd_report, "export-csv": cmd_export_csv, "gate-diag": cmd_gate_diag,
-     "gate-eval": cmd_gate_eval}[a.cmd](a)
+     "gate-eval": cmd_gate_eval, "expand-gen": cmd_expand_gen, "gate-llm": cmd_gate_llm}[a.cmd](a)
 
 
 if __name__ == "__main__":
