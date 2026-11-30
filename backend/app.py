@@ -3,7 +3,7 @@ AH-PoC  FastAPI 서버 (React ↔ Colab 연결)
 
 엔드포인트
     GET  /api/health     → {search_loaded, generate_ready}
-    POST /api/chat       → {answer, insufficient, sources, hospital, intent}
+    POST /api/chat       → {answer, insufficient, sources, hospital, intent, emergency}
     POST /api/hospitals  → find_nearby() 결과 그대로
 
 실행 (저장소 루트에서)
@@ -20,12 +20,20 @@ AH-PoC  FastAPI 서버 (React ↔ Colab 연결)
       → 키를 os.environ에 넣은 뒤 첫 호출 때 import되고, 실패한 import는 다음 호출에서 다시 시도된다.
     - API 키는 코드/저장소에 쓰지 않는다. 로컬은 .env, Colab은 노트북 변수 → os.environ.
 
-/api/chat 흐름 (의도 분류 → 갈래)
+/api/chat 흐름 (응급 판정 → 의도 분류 → 갈래)
+    입력 → emergency.assess() (키워드 ∪ Gemini. docs/emergency_criteria_v1.md)
+       ├─ E1_MENTAL (1-자) → 위기 안내만 반환 (라우터·검색·답변·진료과 추천 생략. 1-다-2 등 E1과 같이 걸리면 E1 안내가 먼저)
+       ├─ E1 → 일반 흐름을 계속하되 off_topic/smalltalk·보류 상황 A·B 문구는 내보내지 않고, 진료과는 응급의학과로 고정
+       └─ E2 / NONE → 일반 흐름 (E2는 약한 안내를 붙임)
     입력 + 최근 대화 → generate.route() (Gemini 1회)
        ├─ smalltalk  → 짧은 응답만 (검색 X, 진료과 X)
        ├─ medical    → 검색 + 답변 ∥ 진료과 추천
        ├─ followup   → 이전 대화를 반영해 다시 쓴 질문으로 검색 + 답변 ∥ 진료과 추천
        └─ off_topic  → "의학 관련 질문만 도와드려요" 안내
+    응답의 emergency 필드: {level, flags, items, notices:[{type,text}]} 또는 null(NONE).
+    EMERGENCY_NOTICE_IN_ANSWER가 켜져 있으면 notices 문구를 answer 맨 앞에도 붙인다 (프론트가 emergency 필드를 그리기 전까지의 임시 처리).
+    개인정보: 사용자 입력 원문은 디스크·로그에 남기지 않는다. 후속 질문용으로 메모리에만 HISTORY_TTL(30분) 동안 보관한다.
+    예외 로그에는 예외 종류만 남긴다 (예외 메시지·traceback에 입력이 섞일 수 있음).
     최근 대화: 요청에 history가 있으면 그것을 쓰고, 없으면(현재 프론트는 {message}만 보냄)
     서버가 클라이언트별로 최근 대화를 기억해 둔다 (_history_for / _remember 참고).
 """
@@ -54,6 +62,7 @@ from pydantic import BaseModel, ConfigDict, Field
 import generate
 import search
 
+from . import emergency
 from .evidence import attach_evidence, load_case_labels
 
 logger = logging.getLogger("ah-poc.app")
@@ -75,6 +84,17 @@ HISTORY_MAX_CLIENTS = 500  # 메모리 보호: 넘으면 가장 오래된 클라
 # 15초면 첫 호출이 실패해도 재시도(5초 대기 + 15초)까지 ANSWER_TIMEOUT 안에 끝난다.
 # (GEMINI_TIMEOUT_MS 환경변수는 진료과 추천도 쓰므로 건드리지 않고 generate에만 적용)
 GENERATE_TIMEOUT_MS = 15_000
+
+# 임시: 프론트가 emergency 필드를 그리기 전까지, 안내 문구(notices)를 answer 맨 앞에도 붙인다.
+# C가 emergency 필드를 반영하면 끈다 (환경변수 EMERGENCY_NOTICE_IN_ANSWER=0 또는 이 값을 False로).
+EMERGENCY_NOTICE_IN_ANSWER = os.environ.get("EMERGENCY_NOTICE_IN_ANSWER", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+
+NOTICE_SEP = chr(10) * 2  # 안내 문구와 본문 사이 빈 줄
 
 MSG_NOT_LOADED = (
     "검색 모듈이 아직 로드되지 않았습니다. 서버 준비가 끝난 뒤 다시 시도해 주세요."
@@ -241,6 +261,49 @@ def _remember(key, user_text, assistant_text=None):
                 del _histories[k]
 
 
+# E1_MENTAL 다음 턴 처리용: 원문 없이 "마지막 E1_MENTAL 판정 시각"만 대화 기록과 같은 키로, 같은 기간(HISTORY_TTL) 보관한다.
+_mental_at = {}  # key → time.monotonic() 값
+_mental_lock = threading.Lock()
+
+
+def _mental_recent(key):
+    """이 세션에서 HISTORY_TTL 안에 E1_MENTAL 판정이 있었는가 (만료된 표시는 지운다)."""
+    now = time.monotonic()
+    with _mental_lock:
+        at = _mental_at.get(key)
+        if at is None:
+            return False
+        if now - at > HISTORY_TTL:
+            del _mental_at[key]
+            return False
+        return True
+
+
+def _mark_mental(key):
+    now = time.monotonic()
+    with _mental_lock:
+        _mental_at[key] = now
+        if len(_mental_at) > HISTORY_MAX_CLIENTS:
+            for k in sorted(_mental_at, key=_mental_at.get)[: len(_mental_at) - HISTORY_MAX_CLIENTS]:
+                del _mental_at[k]
+
+
+PREV_MAX_CHARS = 500  # 응급 판정에 이어 붙이는 직전 사용자 메시지의 최대 길이 (뒤쪽을 쓴다)
+
+
+def _prev_user_text(history):
+    """대화 기록에서 가장 최근 사용자 메시지 1개 (없으면 "")."""
+    for t in reversed(history or []):
+        if t.get("role") == "user" and t.get("content"):
+            return str(t["content"])[-PREV_MAX_CHARS:]
+    return ""
+
+
+def _log_error(what, exc):
+    """예외 종류만 남긴다. 예외 메시지·traceback에는 사용자 입력(질문 일부, 위치 등)이 섞일 수 있다."""
+    logger.error("%s (%s)", what, type(exc).__name__)
+
+
 def _route(message, history):
     """의도 분류. 클라이언트가 없거나 실패/시간 초과면 의학 질문 + 원 입력 (예전 흐름)."""
     fallback = {"intent": "medical", "query": message, "reply": ""}
@@ -251,19 +314,20 @@ def _route(message, history):
         return fut.result(timeout=ROUTE_TIMEOUT)
     except FutureTimeout:
         logger.warning("의도 분류 시간 초과 (%ss) → 의학 질문으로 처리", ROUTE_TIMEOUT)
-    except Exception:
-        logger.exception("의도 분류 실패 → 의학 질문으로 처리")
+    except Exception as e:
+        _log_error("의도 분류 실패 → 의학 질문으로 처리", e)
     return fallback
 
 
-def _answer_part(message):
-    result = generate.answer(message)  # mode="rag"
+def _answer_part(message, emergency_flag=False):
+    result = generate.answer(message, emergency=emergency_flag)  # mode="rag"
     # 보류일 때 generate는 (관련 없는) 검색 청크를 그대로 담아 보내므로 근거로 내보내지 않는다
     sources = [] if result["insufficient"] else attach_evidence(result["sources"])
     return {
         "answer": result["answer"],
         "insufficient": bool(result["insufficient"]),
         "sources": sources,
+        "reason": result.get("reason"),  # 보류 이유 (응답에는 내보내지 않고 chat()이 E1 처리에 쓴다)
     }
 
 
@@ -275,44 +339,125 @@ def _dept_part(message):
     return recommend_dept(message)
 
 
+def _emergency_field(a):
+    """응답의 emergency 필드. 안내할 것이 없으면(NONE이고 MENTAL_INFO도 아니면) None(null)."""
+    notices = a.notices
+    if not notices:
+        return None
+    return {
+        "level": a.level,  # 가장 높은 등급: "E1_MENTAL" | "E1" | "E2" | "NONE" (MENTAL_INFO만 있으면 NONE)
+        "flags": list(a.flags),  # 표시할 등급들 (표시 순서). 예: ["E1", "E1_MENTAL"]
+        "items": list(a.items),  # 별표 1 항목 ID
+        "notices": notices,  # [{"type": 등급 또는 "MENTAL_INFO", "text": 문구}] 표시 순서
+    }
+
+
+def _with_notices(a, body):
+    """EMERGENCY_NOTICE_IN_ANSWER가 켜져 있으면 안내 문구를 body 앞에 붙인다 (body가 비어 있으면 안내만)."""
+    if not (EMERGENCY_NOTICE_IN_ANSWER and a.notices):
+        return body
+    # 응급 안내(E1/E1_MENTAL/E2)는 본문 앞, MENTAL_INFO(상담 번호 안내)는 본문 뒤
+    head = [n["text"] for n in a.notices if n["type"] != emergency.MENTAL_INFO]
+    tail = [n["text"] for n in a.notices if n["type"] == emergency.MENTAL_INFO]
+    return NOTICE_SEP.join(head + ([body] if body else []) + tail)
+
+
+def _scrub(text, where):
+    """"응급이 아니다" 단정 문장 제거. 로그에는 검출 사실(위치, 개수)만 남긴다."""
+    cleaned, n = emergency.remove_not_emergency_claims(text)
+    if n:
+        logger.warning("응급 단정 표현 제거 where=%s count=%d", where, n)
+    return cleaned
+
+
+def _scrub_hospital(hospital):
+    if hospital and hospital.get("reason"):
+        hospital = {**hospital, "reason": _scrub(hospital["reason"], "dept_reason")}
+    return hospital
+
+
 @app.post("/api/chat")
 def chat(req: ChatRequest, request: Request):
-    """① 의도 분류 → ② 갈래별 처리.
+    """① 응급 판정 → ② 의도 분류 → ③ 갈래별 처리.
     의학 질문이면 답변 생성과 진료과 추천을 동시에 돌린다. 한쪽이 실패/시간 초과여도 다른 쪽 결과는 돌려준다."""
     key = _client_key(req, request)
     history = (
         [t.model_dump() for t in req.history] if req.history is not None else _history_for(key)
     )
 
+    # ① 응급 판정 (키워드 ∪ Gemini, 직렬). 로그에는 등급·항목 ID·판정 경로만 남긴다.
+    # 직전 사용자 메시지 1개와 이어 붙여 판정한다 ("계속 그래요" 같은 짧은 후속 입력이 응급 문맥을 잃지 않도록).
+    # 서버가 기억하는 대화(메모리 30분)에서만 가져오며, E1_MENTAL 턴은 기록하지 않으므로 이어 붙지 않는다.
+    prev = _prev_user_text(history)
+    a = emergency.assess(f"{prev} {req.message}" if prev else req.message)
+    # 직전 턴이 E1_MENTAL이었다면(30분 이내) 방법·수단·복용량·고통을 묻는 후속 질문도 E1_MENTAL로 올리고,
+    # 그 밖의 질문은 일반 흐름 + 상담 번호 안내(MENTAL_INFO)로 보낸다. 로그에는 after_mental 여부만 남긴다.
+    after = _mental_recent(key)
+    if after:
+        a, _ = emergency.after_mental(a, req.message)
+    logger.info(
+        "emergency level=%s items=%s paths=%s mental_info=%s with_prev=%s after_mental=%s",
+        a.level,
+        ",".join(a.items),
+        ",".join(a.paths),
+        a.mental_info,
+        bool(prev),
+        after,
+    )
+    emerg = _emergency_field(a)
+
+    # E1_MENTAL(1-자): 위기 안내만. 라우터·검색·답변·진료과 추천은 실행하지 않는다 (일반 답변이 방법·용량 정보를 담을 위험).
+    # 1-다-2 등 E1과 같이 걸리면 E1 안내가 먼저 나가고(notices 순서), 진료과는 응급의학과로 고정한다.
+    # 이 턴은 대화 기록에도 남기지 않는다.
+    if emergency.E1_MENTAL in a.flags:
+        _mark_mental(key)  # 시각만 갱신한다 (원문은 저장하지 않는다)
+        return {
+            "answer": _with_notices(a, ""),
+            "insufficient": False,
+            "sources": [],
+            "hospital": emergency.fixed_emergency_hospital() if emergency.E1 in a.flags else None,
+            "intent": "emergency",
+            "emergency": emerg,
+        }
+
+    is_e1 = a.level == emergency.E1
+
+    # ② 의도 분류
     r = _route(req.message, history)
+    if is_e1 and r["intent"] in ("smalltalk", "off_topic"):
+        # E1이면 off_topic·잡담 문구를 내보내지 않는다 → 의학 질문으로 처리
+        r = {"intent": "medical", "query": req.message, "reply": ""}
     intent, query = r["intent"], r["query"] or req.message
-    logger.info("intent=%s query=%r", intent, query if intent == "followup" else "")
+    logger.info("intent=%s", intent)  # 질문 내용은 로그에 남기지 않는다
 
     # 인사·잡담 / 의학과 무관 → 검색·진료과 추천 없이 짧게 응답
     if intent in ("smalltalk", "off_topic"):
         _remember(key, req.message, r["reply"])
         return {
-            "answer": r["reply"],
+            "answer": _with_notices(a, r["reply"]),
             "insufficient": False,
             "sources": [],
             "hospital": None,
             "intent": intent,
+            "emergency": emerg,
         }
 
     # 의학 질문 / 후속 질문 → (다시 쓴) 질문으로 검색 + 답변 ∥ 진료과 추천
     start = time.monotonic()
     search_ready = search._index is not None
-    fut_answer = _pool.submit(_answer_part, query) if search_ready else None
-    fut_dept = _pool.submit(_dept_part, query)
+    fut_answer = _pool.submit(_answer_part, query, is_e1) if search_ready else None
+    # E1: 진료과는 응급의학과·응급실로 고정 (Gemini 호출 생략)
+    fut_dept = None if is_e1 else _pool.submit(_dept_part, query)
+    hospital = emergency.fixed_emergency_hospital() if is_e1 else None
 
     # 진료과 추천 (실패 → hospital=None)
-    hospital = None
-    try:
-        hospital = fut_dept.result(timeout=DEPT_TIMEOUT)
-    except FutureTimeout:
-        logger.warning("진료과 추천 시간 초과 (%ss)", DEPT_TIMEOUT)
-    except Exception:
-        logger.exception("진료과 추천 실패")
+    if fut_dept is not None:
+        try:
+            hospital = fut_dept.result(timeout=DEPT_TIMEOUT)
+        except FutureTimeout:
+            logger.warning("진료과 추천 시간 초과 (%ss)", DEPT_TIMEOUT)
+        except Exception as e:
+            _log_error("진료과 추천 실패", e)
 
     # 답변 (실패 → 오류 안내 + insufficient=True + sources=[])
     ok = False
@@ -326,15 +471,31 @@ def chat(req: ChatRequest, request: Request):
         except FutureTimeout:
             logger.warning("답변 생성 시간 초과 (%ss)", ANSWER_TIMEOUT)
             out = {"answer": MSG_ANSWER_TIMEOUT, "insufficient": True, "sources": []}
-        except Exception:
-            logger.exception("답변 생성 실패")
+        except Exception as e:
+            _log_error("답변 생성 실패", e)
             out = {"answer": MSG_ANSWER_FAILED, "insufficient": True, "sources": []}
 
-    # 대화 기억: 후속 질문은 다시 쓴 질문을 남겨야 다음 후속 질문도 주제를 따라간다.
-    # 오류 안내는 대화 내용이 아니므로 답변으로 남기지 않는다.
-    _remember(key, query, out["answer"] if ok else None)
+    # E1: 보류 문구는 내보내지 않는다. A("병원에 직접 문의하세요"), B("증상이 계속되면 진료를 받아 보세요") 모두
+    # 응급 안내와 어긋나므로 본문을 비우고 안내(notices)만 남긴다. (오류·시간 초과 안내는 보류가 아니므로 그대로 둔다)
+    if is_e1 and ok and out.get("reason") in ("not_answerable", "low_score", "no_evidence"):
+        out = {"answer": "", "insufficient": True, "sources": [], "reason": out["reason"]}
 
-    return {**out, "hospital": hospital, "intent": intent}
+    # "응급이 아니다" 단정 표현 제거 (Gemini가 만든 답변·진료과 추천 이유)
+    body = _scrub(out["answer"], "answer")
+    hospital = _scrub_hospital(hospital)
+
+    # 대화 기억: 후속 질문은 다시 쓴 질문을 남겨야 다음 후속 질문도 주제를 따라간다.
+    # 오류 안내는 대화 내용이 아니므로 답변으로 남기지 않는다. (안내 문구는 본문이 아니므로 기억하지 않는다)
+    _remember(key, query, body if ok else None)
+
+    return {
+        "answer": _with_notices(a, body),
+        "insufficient": out["insufficient"],
+        "sources": out["sources"],
+        "hospital": hospital,
+        "intent": intent,
+        "emergency": emerg,
+    }
 
 
 @app.post("/api/hospitals")
@@ -351,8 +512,8 @@ def hospitals(req: HospitalsRequest):
         )  # 지연 import: 키 설정 이후에 처음 import
 
         return find_nearby(dept, req.lat, req.lon)
-    except Exception:
-        logger.exception("병원 검색 실패")
+    except Exception as e:
+        _log_error("병원 검색 실패", e)  # traceback의 요청 URL에 위치(lat/lon)가 섞일 수 있어 종류만 남긴다
         raise HTTPException(
             status_code=502,
             detail="병원 정보를 가져오지 못했습니다. 잠시 후 다시 시도해 주세요.",

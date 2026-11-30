@@ -1,6 +1,5 @@
 
 import os
-import re
 import json
 
 from pathlib import Path
@@ -43,28 +42,9 @@ def _is_retryable(e):
     return isinstance(e, ServerError) or "Timeout" in type(e).__name__
 
 
-EMERGENCY_DEPT = "응급의학과"
-EMERGENCY_NOTICE = "응급 상황이 의심되므로 즉시 가까운 응급실을 방문하거나 119에 연락하세요."
-
-# LLM이 응급을 놓쳐도 잡아내기 위한 명백한 응급 표현 (오탐이 적은 표현만 둔다)
-EMERGENCY_PATTERNS = [
-    r"피가\s*(많이|엄청|계속|철철|안\s*멈|멈추지\s*않|안\s*그치)",
-    r"출혈이\s*(심|많|멈추지\s*않|안\s*멈)",
-    r"지혈이\s*(안|되지\s*않)",
-    r"(피를|피가)\s*토",
-    r"토혈|객혈",
-    r"의식(을|이)\s*(잃|없)",
-    r"기절|실신",
-    r"숨(을|이)\s*(못\s*쉬|안\s*쉬어|막혀)",
-    r"경련|발작",
-    r"(깊게|깊이)\s*(베|찔|찢)",
-    r"칼에\s*찔",
-]
-
-
-def _has_emergency_keyword(text):
-    return any(re.search(p, text) for p in EMERGENCY_PATTERNS)
-
+# 응급 키워드 판정은 backend/emergency.py가 chat()에서 한 번만 한다 (여기서 따로 돌리지 않는다).
+# 아래 needs_emergency는 Gemini의 판단이며, E1이면 chat()이 이 함수를 호출하지 않고 응급의학과로 고정한다.
+from .emergency import EMERGENCY_DEPT
 
 # 공식 진료과 목록
 DEPARTMENTS = list(DEPT_CODES.keys())
@@ -190,11 +170,6 @@ def recommend_dept(question):
     department = result["department"]
     reason = result["reason"]
     needs_emergency = bool(result["needs_emergency"])
-
-    # LLM 판단은 호출마다 달라질 수 있으므로, 명백한 응급 표현은 규칙으로 한 번 더 잡는다
-    if not needs_emergency and _has_emergency_keyword(question):
-        needs_emergency = True
-        reason = EMERGENCY_NOTICE + " " + reason
 
     # 응급이면 진료과와 무관하게 응급의학과(응급실)로 안내한다
     if needs_emergency:
