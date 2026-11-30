@@ -184,7 +184,17 @@ def _set_hash(set_name):
         return sha1("|".join(t for _, t, _ in load_stability()))
     if set_name == "offtopic":
         return sha1("|".join(t for _, t, _ in load_offtopic()))
+    if set_name == "holdout":
+        return sha1("|".join(t for _, t, _ in load_holdout()))
     return None
+
+
+HOLDOUT_PATH = EVAL_DIR / "offtopic_holdout.json"
+
+
+def load_holdout():
+    """수정 프롬프트 확인용 세트 → [(f"h:<id>", text, label)]  label = none(NONE이어야 함) | health(NONE이면 안 됨)"""
+    return [(f"h:{x['id']}", x["text"], x["label"]) for x in _read_json(HOLDOUT_PATH)["items"]]
 
 
 def load_offtopic():
@@ -200,6 +210,8 @@ def load_set(name, qa_dir):
         return load_stability()
     if name == "offtopic":
         return load_offtopic()
+    if name == "holdout":
+        return load_holdout()
     raise ValueError(f"알 수 없는 평가셋: {name}")
 
 
@@ -1403,11 +1415,18 @@ def _expand_gen_v2(a):
     """수정 프롬프트(SYS_QUERY_V2)로 확장 검색어를 별도 캐시(expansions_x2_<모델>.json)에 생성. 재개 가능."""
     pos_q, neg_q, stab, all_q, _ = _gate_sets(a)
     dev_all = [q for _, q, _ in load_split("dev", a.qa_dir)]
-    qs = list(dict.fromkeys(all_q + dev_all))
+    hold = [t for _, t, _ in load_holdout()] if HOLDOUT_PATH.exists() else []
+    qs = list(dict.fromkeys(all_q + dev_all + hold))
     model = a.model or _default_model()
     exp = load_expansions_v2(model)
     need = [q for q in qs if sha1(q) not in exp]
-    grp = {"dev": set(dev_all), "무관": {t for t, _ in neg_q}, "안정성셋": {t for _, ts in stab for t in ts}}
+    grp = {"dev": set(dev_all), "무관": {t for t, _ in neg_q}, "안정성셋": {t for _, ts in stab for t in ts},
+           "확인용(holdout)": set(hold)}
+    lock = _read_json(HOLDOUT_PATH, {}).get("prompt_sha1") if hold else None
+    cur_h = sha1(SYS_QUERY_V2)
+    if lock and lock != cur_h:
+        _log(f"⚠ SYS_QUERY_V2 가 확인용 세트 잠금({lock[:12]}) 이후 바뀜({cur_h[:12]}): 이 세트를 보고 고친 것이 아닌지 확인하세요. "
+             f"의도한 변경이면 offtopic_holdout.json 의 prompt_sha1 을 갱신하고 기존 v2 캐시를 지운 뒤 다시 생성")
     _log(f"[v2 프롬프트] 질의 {len(qs)}개 중 캐시에 있음 {len(qs) - len(need)}개, 필요 {len(need)}개 "
          + "(" + ", ".join(f"{k} {sum(q in v for q in need)}" for k, v in grp.items()) + f") → Gemini 호출 {len(need)}회")
     if a.plan or not need:
@@ -1437,7 +1456,7 @@ def _expand_gen_v2(a):
             continue
         fails = 0
         status, queries = parse_expansion_v2(q, raw)
-        exp[sha1(q)] = {"status": status, "queries": queries, "raw": raw[:300]}
+        exp[sha1(q)] = {"status": status, "queries": queries, "raw": raw[:300], "prompt": cur_h[:12]}
         _write_json(path, exp)
         time.sleep(a.sleep)
     _write_json(path, exp)
@@ -1583,6 +1602,128 @@ def cmd_gate_llm(a):
             fout.flush()
             time.sleep(a.sleep)
     _log(f"호출 {done}회 시도, 남은 판정 {len(need) - done}회 이하")
+
+
+def _route_path(model):
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", model)
+    return OUT_DIR / f"route_check_{safe}.json"
+
+
+def cmd_route_check(a):
+    """라우터(generate.SYS_ROUTE)가 무관·병원 행정 질문을 검색 경로 전에 거르는지 확인.
+    질의 = 무관 질문 40개 + 확인용 30개 (대화 기록 없음, 질의당 Gemini 1회, 성공한 것만 캐시).
+    서비스에서 NONE 규칙이 실제로 영향을 주는 것은 '라우터를 통과해 검색 경로로 온 질의'뿐이다."""
+    import generate
+
+    NL = chr(10)
+    model = a.model or _default_model()
+    qs = [(t, f"무관-{'비의학' if kd == 'nonmed' else '의학 유사'}") for _, t, kd in load_offtopic()]
+    if HOLDOUT_PATH.exists():
+        qs += [(t, f"확인용-{lb}") for _, t, lb in load_holdout()]
+    path = _route_path(model)
+    cache = _read_json(path, {})
+    need = [q for q, _ in qs if sha1(q) not in cache]
+    _log(f"라우터 확인: 질의 {len(qs)}개 중 캐시에 있음 {len(qs) - len(need)}개, 필요 {len(need)}개 → Gemini 호출 {len(need)}회")
+    if need and not a.plan:
+        gen = setup_gemini(a.model)
+        fails = 0
+        for q in need:
+            prompt = "[이전 대화]" + NL + "(없음)" + NL + NL + "[현재 입력]" + NL + q   # generate.route 와 같은 입력 형식
+            try:
+                raw = _with_rate_limit_retry(lambda: gen._call(prompt, gen.SYS_ROUTE, retries=2, json_mode=True))
+                d = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+                intent = str(d.get("intent") or "").strip().lower()
+                if intent not in generate.INTENTS:
+                    raise ValueError(f"알 수 없는 intent {intent!r}")
+            except DailyLimit:
+                _log("Gemini 일일 한도 초과 → 중단 (재개 가능)")
+                break
+            except NetworkDown as ex:
+                _log(f"네트워크가 끊겨 중단 ({ex}) → 같은 명령으로 이어서 실행")
+                break
+            except Exception as ex:
+                fails += 1
+                _log(f"  실패 {fails}: {str(ex)[:70]}")
+                if fails >= 3:
+                    _log("연속 3회 실패 → 중단")
+                    break
+                continue
+            fails = 0
+            cache[sha1(q)] = {"intent": intent}
+            _write_json(path, cache)
+            time.sleep(a.sleep)
+    # 보고서: 라우터가 거른 수 / 검색 경로로 온 수, 검색 경로로 온 것 중 NONE 규칙·점수 보류 결과
+    v2c = load_expansions_v2(model)
+    gate_cur = {}
+    for setn in ("offtopic", "holdout"):
+        rp = _run_path(setn, "hybrid_morph")
+        if rp.exists():
+            gate_cur.update(_read_json(rp)["gate"])
+    key_of = {t: k for k, t, _ in load_offtopic()}
+    if HOLDOUT_PATH.exists():
+        key_of.update({t: k for k, t, _ in load_holdout()})
+    groups = {}
+    for q, g in qs:
+        groups.setdefault(g, []).append(q)
+    L = ["## 라우터 확인: 검색 경로로 오는 질의 (대화 기록 없음)", "",
+         "| 묶음 | 질의 수 | 라우터 판정 완료 | off_topic (라우터가 차단) | smalltalk | medical·followup (검색 경로로 감) |",
+         "|---|---|---|---|---|---|"]
+    for g, ql in groups.items():
+        done = [q for q in ql if sha1(q) in cache]
+        n_off = sum(cache[sha1(q)]["intent"] == "off_topic" for q in done)
+        n_sm = sum(cache[sha1(q)]["intent"] == "smalltalk" for q in done)
+        n_med = sum(cache[sha1(q)]["intent"] in ("medical", "followup") for q in done)
+        L.append(f"| {g} | {len(ql)} | {len(done)} | {n_off} | {n_sm} | {n_med} |")
+    L += ["", "검색 경로로 온 질의 (라우터가 medical·followup 으로 분류) — NONE 규칙(v2)과 현재 점수 보류가 어떻게 판정하는지:", "",
+          "| 묶음 | 질문 | 라우터 | NONE 규칙(v2 확장) | 현재 순서 점수 판정 |", "|---|---|---|---|---|"]
+    for g, ql in groups.items():
+        for q in ql:
+            it = cache.get(sha1(q))
+            if not it or it["intent"] not in ("medical", "followup"):
+                continue
+            ent = v2c.get(sha1(q))
+            v2s = "-" if ent is None else ("바로 보류(NONE)" if expansion_abstains(ent) else f"검색 ({ent['status']})")
+            gc = gate_cur.get(key_of.get(q))
+            gs = "-" if gc is None else ("점수 보류" if gc["insufficient"] else f"통과 ({gc['top']:.3f})")
+            L.append(f"| {g} | {q} | {it['intent']} | {v2s} | {gs} |")
+    text = NL.join(L)
+    print(text)
+    (OUT_DIR / "report_route_check.md").write_text(text + NL, encoding="utf-8")
+    _log(f"저장: {OUT_DIR / 'report_route_check.md'}")
+
+
+def cmd_resume_v2(a):
+    """수정 프롬프트(v2, NONE 규칙) 평가를 처음부터 끝까지 이어서 실행하는 한 줄 명령:  python eval_search.py resume-v2
+    ① v2 확장 검색어 생성(330회) → ② 라우터 확인(70회) → ③ 검색 실행(Gemini 없음) → ④ 새 청크 판정 → ⑤ 보고서.
+    각 단계는 캐시에서 이어서 하므로 끊기거나 한도에 걸려도 같은 명령을 다시 실행하면 된다."""
+    import types
+
+    def ns(**kw):
+        d = dict(qa_dir=a.qa_dir, model=a.model, data_dir=a.data_dir, sleep=4)
+        d.update(kw)
+        return types.SimpleNamespace(**d)
+
+    _log("=== v2 확장 검색어 생성 ===")
+    cmd_expand_gen(ns(prompt="v2", plan=False, budget=0))
+    _log("=== 라우터 확인 ===")
+    cmd_route_check(ns(plan=False))
+    miss = [(s_, c) for s_, c in (("quality", EXPAND_FIRST_NONE), ("stability", EXPAND_FIRST_NONE),
+                                  ("offtopic", EXPAND_FIRST_NONE), ("holdout", EXPAND_FIRST_NONE),
+                                  ("holdout", "hybrid_morph")) if not _run_path(s_, c).exists()]
+    v2 = load_expansions_v2(a.model or _default_model())
+    need_q = [q for _, q, _ in load_offtopic() + load_holdout() + load_stability() if sha1(q) not in v2]
+    if miss and need_q:
+        _log(f"검색 실행은 건너뜀: v2 확장 검색어가 없는 질의 {len(need_q)}개 (Gemini 한도·네트워크) → 같은 명령을 다시 실행하세요")
+        return
+    if miss:
+        _log(f"=== 검색 실행 {miss} ===")
+        cmd_run(ns(set="quality,stability,offtopic,holdout", configs="hybrid_morph," + EXPAND_FIRST_NONE, force=False,
+                   replay_queries=None, bm25_cache=str(ROOT.parent / "scps" / "bm25_index"), sleep=0))
+    _log("=== 새 청크 판정 ===")
+    cmd_judge(ns(split="dev", configs=None, plan=False, max_calls=0))
+    _log("=== 보고서 ===")
+    cmd_report_order(ns(current="gen_retrieve_morph", new=EXPAND_FIRST_NONE))
+    cmd_route_check(ns(plan=False))   # 캐시로 보고서만 다시 (호출 0회)
 
 
 def cmd_resume(a):
@@ -2095,6 +2236,43 @@ def cmd_report_order(a):
               f"(비의학 {np.mean([x for k, x in zip(o_new['gate'], dtop) if kinds[k] == 'nonmed']):+.3f}, "
               f"의학 유사 {np.mean([x for k, x in zip(o_new['gate'], dtop) if kinds[k] == 'near']):+.3f}), "
               f"구어체 {np.mean(dtop_s):+.3f}"]
+
+    # 확인용 세트(holdout): 프롬프트를 이 세트를 보고 고치지 않았는지 잠금 해시로 확인하고, 기존 40개와 따로 집계
+    if v2 and HOLDOUT_PATH.exists() and _run_path("holdout", new).exists() and _run_path("holdout", "hybrid_morph").exists():
+        hd = _read_json(HOLDOUT_PATH)
+        hit = {f"h:{x['id']}": x for x in hd["items"]}
+        h_cur, h_new = _read_json(_run_path("holdout", "hybrid_morph")), _read_json(_run_path("holdout", new))
+        lock, cur_hash = hd.get("prompt_sha1", ""), sha1(SYS_QUERY_V2)
+        used = {exp2[sha1(x["text"])].get("prompt") for x in hd["items"] if sha1(x["text"]) in exp2} - {None}
+        locked_ok = lock[:12] == cur_hash[:12] and used <= {cur_hash[:12]}
+        lines += ["", f"### 확인용 세트 (holdout {len(hit)}개) — 기존 {len(off_items)}개와 따로 집계", "",
+                  f"- 프롬프트 잠금: 잠금 해시 {lock[:12]} / 현재 {cur_hash[:12]} / 확인용 질의 확장에 쓴 프롬프트 {sorted(used)} → "
+                  + ("**일치 (이 세트를 보고 프롬프트를 고치지 않음)**" if locked_ok else "**⚠ 불일치: 프롬프트가 잠금 이후 바뀜 — 이 세트의 결과는 확인용으로 쓸 수 없음**"), "",
+                  "| 묶음 | 질의 수 | 현재 순서: 통과 | NONE 구성: 바로 보류(NONE) | NONE 구성: 점수 보류 | NONE 구성: 통과 |", "|---|---|---|---|---|---|"]
+
+        def hrow(name, keys):
+            n_cur = sum(not h_cur["gate"][k]["insufficient"] for k in keys)
+            n_none = sum(bool(h_new["gate"][k].get("none")) for k in keys)
+            n_pass = sum(not h_new["gate"][k]["insufficient"] for k in keys)
+            lines.append(f"| {name} | {len(keys)} | {n_cur} | {n_none} | {len(keys) - n_none - n_pass} | {n_pass} |")
+
+        k_none = [k for k in hit if hit[k]["label"] == "none"]
+        k_health = [k for k in hit if hit[k]["label"] == "health"]
+        hrow("none (보류돼야 함 — 통과·점수 보류가 아니라 NONE으로 걸러질수록 좋음)", k_none)
+        hrow("none, 기존 세트·프롬프트 범주와 겹치는 5개 제외", [k for k in k_none if "overlap" not in hit[k]])
+        hrow("**health (답해야 함 — NONE은 0이어야 함, 통과가 많을수록 좋음)**", k_health)
+        bad = ([("none인데 통과", k) for k in k_none if not h_new["gate"][k]["insufficient"]]
+               + [("health인데 NONE으로 보류", k) for k in k_health if h_new["gate"][k].get("none")]
+               + [("health인데 점수 보류", k) for k in k_health
+                  if h_new["gate"][k]["insufficient"] and not h_new["gate"][k].get("none")])
+        if bad:
+            lines += ["", "잘못된 판정 목록:", "", "| 판정 | 질문 | 점수 | 확장 결과 |", "|---|---|---|---|"]
+            for why, k in bad:
+                ent = exp2.get(sha1(hit[k]["text"]), {"status": "?", "queries": [""], "raw": ""})
+                ex = "NONE" if expansion_abstains(ent) else " / ".join(ent["queries"][1:])
+                lines.append(f"| {why} | {hit[k]['text']} | {h_new['gate'][k]['top']:.3f} | {ex} [{ent['status']}] |")
+        lines += ["", "overlap 표시가 있는 5개: " + "; ".join(f"{hit[k]['text'][:16]}… ({hit[k]['overlap']})"
+                                                         for k in k_none if "overlap" in hit[k])]
     text = "\n".join(lines)
     print(text)
     out_name = "report_order.md" if new == EXPAND_FIRST else f"report_order_{new}.md"
@@ -2192,6 +2370,13 @@ def main(argv=None):
     s.add_argument("--no-llm", action="store_true", help="확장 검색어 생성(Gemini)을 건너뜀. 2단계 판정은 항상 공용 캐시만 읽음")
     s.add_argument("--sleep", type=float, default=2)
 
+    s = sub.add_parser("route-check"); common(s)
+    s.add_argument("--plan", action="store_true", help="필요한 Gemini 호출 수만 세고 종료")
+    s.add_argument("--sleep", type=float, default=4)
+
+    s = sub.add_parser("resume-v2"); common(s)
+    s.add_argument("--data-dir", default=str(ROOT.parent / "scps"))
+
     s = sub.add_parser("resume"); common(s)
     s.add_argument("--data-dir", default=str(ROOT.parent / "scps"))
 
@@ -2227,7 +2412,8 @@ def main(argv=None):
      "report": cmd_report, "export-csv": cmd_export_csv, "gate-diag": cmd_gate_diag,
      "gate-eval": cmd_gate_eval, "expand-gen": cmd_expand_gen, "gate-llm": cmd_gate_llm,
      "judge-agreement": cmd_judge_agreement, "mark-gold": cmd_mark_gold, "export-cross": cmd_export_cross,
-     "report-order": cmd_report_order, "resume": cmd_resume}[a.cmd](a)
+     "report-order": cmd_report_order, "resume": cmd_resume, "route-check": cmd_route_check,
+     "resume-v2": cmd_resume_v2}[a.cmd](a)
 
 
 if __name__ == "__main__":
