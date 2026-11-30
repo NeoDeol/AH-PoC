@@ -337,7 +337,8 @@ def _merge_retrieve(search, q, queries, kwargs, strategy, ce=None, k=K_MAIN):
 
 
 def _is_gen(cfg):
-    return cfg.startswith("gen_retrieve")
+    """서비스 경로(Gemini 확장) 구성: 품질셋은 dev만, 상위 5개만 저장"""
+    return cfg.startswith("gen_")
 
 
 def _run_path(set_name, cfg):
@@ -912,29 +913,84 @@ def cmd_gate_eval(a):
     stab = [(g["gid"], [g["base"]] + g["variants"]) for g in st["groups"]]
     all_q = list(dict.fromkeys(pos_q + [t for t, _ in neg_q] + [t for _, ts in stab for t in ts]))
 
-    # ---- 특징 계산 (캐시)
+    # ---- 특징 계산 (캐시). 리랭커 점수는 max_length별로 따로 저장 ("rr" = 512, "rr768", "rr1024")
     feat_path = OUT_DIR / "gate_features.json"
     feats = _read_json(feat_path, {})
-    todo = [q for q in all_q if sha1(q) not in feats or "rr" not in feats[sha1(q)]]
+    rrk = "rr" if a.rr_max_len == 512 else f"rr{a.rr_max_len}"
+
+    def ensure_search():
+        if getattr(search, "_index", None) is None:
+            search.load(a.data_dir, use_bm25=False)
+
+    todo = [q for q in all_q if sha1(q) not in feats or rrk not in feats[sha1(q)]]
     if todo:
-        search.load(a.data_dir, use_bm25=False)
+        ensure_search()
         from sentence_transformers import CrossEncoder
         ce = CrossEncoder(RERANKER, max_length=a.rr_max_len, device="cpu")
         _log(f"특징 계산 {len(todo)}개 질의 (리랭커 {RERANKER}, max_length {a.rr_max_len})")
         t0 = time.time()
         for n, q in enumerate(todo, 1):
-            res = search.search(q, k=K_EVAL, mode="dense")
-            rr = ce.predict([(q, r["text"]) for r in res], batch_size=10, show_progress_bar=False)
-            feats[sha1(q)] = {"cos": [r["score"] for r in res], "ids": [r["id"] for r in res],
-                              "src": [r["src"] for r in res], "rr": [round(float(x), 5) for x in rr]}
+            h = sha1(q)
+            if h in feats:  # 검색 결과는 재사용, 리랭커 점수만 이 길이로 계산
+                f = feats[h]
+                docs = [search._texts[i] for i in f["ids"]]
+            else:
+                res = search.search(q, k=K_EVAL, mode="dense")
+                f = feats[h] = {"cos": [r["score"] for r in res], "ids": [r["id"] for r in res],
+                                "src": [r["src"] for r in res]}
+                docs = [r["text"] for r in res]
+            rr = ce.predict([(q, d) for d in docs], batch_size=10, show_progress_bar=False)
+            f[rrk] = [round(float(x), 5) for x in rr]
             if n % 25 == 0:
                 _log(f"  {n}/{len(todo)} ({time.time() - t0:.0f}초)")
                 _write_json(feat_path, feats)
         _write_json(feat_path, feats)
 
+    # ---- 확장 검색어 포함 max cos (xcos): 원 질문 + Gemini ko/en 검색어 각각의 dense top-5 최고 코사인
+    #      확장 검색어는 gen_retrieve_morph run에 저장된 것을 먼저 쓰고(서비스는 0.60 이상일 때만 확장해서 저장분이
+    #      그쪽에만 있음), 없는 질의는 Gemini로 만들어 eval/out/expansions_<모델>.json에 캐시한다.
+    exp_path = OUT_DIR / f"expansions_{model_j}.json"
+    exp = _read_json(exp_path, {})
+    for s in ("quality", "stability"):
+        p = _run_path(s, "gen_retrieve_morph")
+        if p.exists():
+            for qs in _read_json(p)["queries_used"].values():
+                if len(qs) > 1:
+                    exp.setdefault(sha1(qs[0]), qs)
+    need_exp = [q for q in all_q if sha1(q) not in exp]
+    if need_exp and not a.no_llm:
+        gen = setup_gemini(a.model)
+        fails = 0
+        for q in need_exp:
+            qs = gen.expand_query(q)
+            if len(qs) > 1:
+                exp[sha1(q)] = qs
+                fails = 0
+            else:
+                fails += 1
+                if fails >= 3:
+                    _log("확장 검색어 생성이 연속 실패 (한도 초과 추정) → 나머지는 '대기'")
+                    break
+            time.sleep(a.sleep)
+    _write_json(exp_path, exp)
+    xtodo = [q for q in all_q if sha1(q) in exp and feats[sha1(q)].get("xq") != exp[sha1(q)]]
+    if xtodo:
+        ensure_search()
+        for q in xtodo:
+            f = feats[sha1(q)]
+            best = max(f["cos"][:K_MAIN])
+            for qq in exp[sha1(q)][1:]:
+                best = max(best, max(r["score"] for r in search.search(qq, k=K_MAIN, mode="dense")))
+            f["xq"], f["xcos"] = exp[sha1(q)], best
+        _write_json(feat_path, feats)
+
     def score(q, kind):
         f = feats[sha1(q)]
-        return max(f["cos"][:K_MAIN]) if kind == "maxcos" else max(f["rr"])
+        if kind == "maxcos":
+            return max(f["cos"][:K_MAIN])
+        if kind == "xcos":
+            return f.get("xcos")
+        return max(f[rrk])
 
     # ---- 2단계 기준의 가운데 구간: Gemini 판정 (캐시, 일일 한도에 걸리면 멈추고 '대기'로 표시)
     pos_s = [score(q, "maxcos") for q in pos_q]
@@ -953,8 +1009,7 @@ def cmd_gate_eval(a):
     need = [q for q in mid if sha1(q) not in llm]
     _log(f"2단계 가운데 구간 [{lo:.3f}, {hi:.3f}): {len(mid)}개 질의, Gemini 판정 필요 {len(need)}개")
     if need and not a.no_llm:
-        if not getattr(search, "_texts", None):
-            search.load(a.data_dir, use_bm25=False)
+        ensure_search()
         gen = setup_gemini(a.model)
         with open(llm_path, "a", encoding="utf-8") as fout:
             for q in need:
@@ -990,9 +1045,17 @@ def cmd_gate_eval(a):
         ("항상 답변 (참고)", None, lambda q: False),
         ("maxcos ≥ 0.60 (현재)", "maxcos", lambda q: score(q, "maxcos") < 0.60),
         (f"maxcos ≥ {cos_t:.3f} (재선정)", "maxcos", lambda q: score(q, "maxcos") < cos_t),
-        (f"rerank ≥ {rr_t:.3f}", "rerank", lambda q: score(q, "rerank") < rr_t),
+        (f"rerank@{a.rr_max_len} ≥ {rr_t:.3f}", "rerank", lambda q: score(q, "rerank") < rr_t),
         (f"2단계: maxcos <{lo:.3f} 보류 / ≥{hi:.3f} 답변 / 가운데 Gemini", None, two_stage),
     ]
+    x_pos = [score(q, "xcos") for q in pos_q]
+    x_neg = [score(t, "xcos") for t, _ in neg_q]
+    x_ready = None not in x_pos + x_neg
+    x_t = _best_threshold(x_pos, x_neg) if x_ready else 0.60
+    cands.append((f"xcos (확장 검색어 포함) ≥ {x_t:.3f}" + ("" if x_ready else " (임시 0.60)"),
+                  "xcos" if x_ready else None,
+                  lambda q: None if score(q, "xcos") is None else score(q, "xcos") < x_t))
+    _log(f"xcos 준비: {sum(sha1(q) in exp for q in all_q)}/{len(all_q)} 질의 (나머지는 확장 검색어 대기)")
     excl = {str(x) for x in a.exclude.split(",") if x}
 
     def rate(vals):
@@ -1014,8 +1077,8 @@ def cmd_gate_eval(a):
              "임계값은 dev+무관 질문의 균형 정확도 최대로 정함(안정성셋은 보지 않음). "
              "음성이 40개뿐이라 임계값·통과율은 낙관적일 수 있음.", "",
              "| 기준 | AUC (전체 음성) | AUC (의학 유사만) | 양성 보류율 ↓ | 비의학 통과율 ↓ | 의학 유사 통과율 ↓ | "
-             "뒤집힘 ↓ | 뒤집힘 (정보 추가 그룹 제외) |",
-             "|---|---|---|---|---|---|---|---|"]
+             "구어체(안정성셋) 보류율 ↓ | 뒤집힘 ↓ | 뒤집힘 (정보 추가 그룹 제외) |",
+             "|---|---|---|---|---|---|---|---|---|"]
     near = [t for t, k in neg_q if k == "near"]
     nonmed = [t for t, k in neg_q if k == "nonmed"]
     sub = [g for g in stab if str(g[0]) not in excl]
@@ -1028,20 +1091,27 @@ def cmd_gate_eval(a):
             auc_all = auc_near = "-"
         lines.append(f"| {name} | {auc_all} | {auc_near} | {rate([fn(q) for q in pos_q])} | "
                      f"{rate([None if fn(t) is None else not fn(t) for t in nonmed])} | "
-                     f"{rate([None if fn(t) is None else not fn(t) for t in near])} | {flip(stab)} | {flip(sub)} |")
+                     f"{rate([None if fn(t) is None else not fn(t) for t in near])} | "
+                     f"{rate([fn(t) for _, ts in stab for t in ts])} | {flip(stab)} | {flip(sub)} |")
     lines += ["", f"2단계 가운데 구간에 든 질의: {len(mid)}개 (Gemini 판정 완료 {len(mid) - len([q for q in mid if sha1(q) not in llm])}개). "
               "가운데 구간 판정은 원 질문 dense top-5 청크로 서비스의 RAG 답변 프롬프트를 그대로 호출한 결과.",
               "", "점수 분포 (중앙값 [최소, 최대])", "",
               "| 점수 | 양성 | 비의학 | 의학 유사 | 안정성셋 |", "|---|---|---|---|---|"]
-    for sk in ("maxcos", "rerank"):
+    for sk in ("maxcos", "rerank", "xcos"):
         def d(qs):
             v = [score(q, sk) for q in qs]
-            return f"{np.median(v):.3f} [{min(v):.3f}, {max(v):.3f}]"
-        lines.append(f"| {sk} | {d(pos_q)} | {d(nonmed)} | {d(near)} | {d([t for _, ts in stab for t in ts])} |")
+            v2 = [x for x in v if x is not None]
+            if not v2:
+                return "-"
+            return f"{np.median(v2):.3f} [{min(v2):.3f}, {max(v2):.3f}]" + \
+                   (f" (n={len(v2)}/{len(v)})" if len(v2) < len(v) else "")
+        name = f"rerank@{a.rr_max_len}" if sk == "rerank" else sk
+        lines.append(f"| {name} | {d(pos_q)} | {d(nonmed)} | {d(near)} | {d([t for _, ts in stab for t in ts])} |")
     text = "\n".join(lines)
     print(text)
-    (OUT_DIR / "report_gate_eval.md").write_text(text + "\n", encoding="utf-8")
-    _log(f"저장: {OUT_DIR / 'report_gate_eval.md'}")
+    out = OUT_DIR / f"report_gate_eval_rr{a.rr_max_len}.md"
+    out.write_text(text + "\n", encoding="utf-8")
+    _log(f"저장: {out}")
 
 
 def _default_model():
