@@ -83,6 +83,10 @@ SYS_RAG = f"""당신은 일반인에게 의학 정보를 설명하는 도우미�
 8. 질문과 직접 관련 없는 자료 내용은 답에 넣지 않습니다.
 9. 5문장 이내로 쉽게 답합니다."""
 
+# 응급 의심 질문(answer(emergency=True))일 때만 SYS_RAG 뒤에 붙는 규칙
+SYS_EMERGENCY_RULE = """
+10. 사용자의 증상은 응급일 수 있습니다. "경과를 지켜보세요", "지켜봐도 됩니다", "집에서 쉬세요"처럼 대기·관찰을 권하는 표현과 응급이 아니라는 단정은 쓰지 않고, 즉시 119 또는 응급실 이용을 권합니다."""
+
 SYS_LLM = """당신은 일반인에게 의학 정보를 설명하는 도우미입니다.
 진단을 내리거나 약 용량을 처방하지 않고, 필요하면 진료를 권합니다.
 5문장 이내로 쉽게 답합니다."""
@@ -440,7 +444,7 @@ def _abstain(reason, sources=None, top=None, queries=None, detail=""):
     }
 
 
-def answer(question, mode="rag", k=K):
+def answer(question, mode="rag", k=K, emergency=False):
     """mode: "rag" | "llm" → {"answer", "sources", "insufficient", "reason", "top_score", "queries"}
     reason   : None | "not_answerable" | "low_score" | "no_evidence" (모듈 docstring 참고)
     top_score: 확장 검색어까지 합친 상위 k개 중 최고 코사인 (llm 모드·NONE은 None). MIN_SCORE 보정용
@@ -473,7 +477,7 @@ def answer(question, mode="rag", k=K):
 
     # ③ 답변 (근거 부족이면 Gemini가 INSUFFICIENT로 보류 — SYS_RAG 규칙 3. 추가 호출 없음)
     prompt = f"[자료]\n{_format_chunks(chunks)}\n\n[질문]\n{question}"
-    text = _call(prompt, SYS_RAG)
+    text = _call(prompt, SYS_RAG + (SYS_EMERGENCY_RULE if emergency else ""))
     if is_insufficient(text):
         return _abstain("no_evidence", sources, top, queries, "gemini insufficient")
 
