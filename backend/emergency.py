@@ -652,6 +652,19 @@ def _sanitize(ids):
     return [i.strip() for i in ids if isinstance(i, str) and (i.strip() in ITEMS or i.strip() == MENTAL_INFO)]
 
 
+def filter_gemini_ids(ids, text, now):
+    """Gemini가 고른 (검증된) 항목 ID 중 코드로 다시 확인해야 하는 것을 걸러 낸다.
+    - 2-마: 소아 단서·체온·시각 조건 (Gemini는 시각을 모른다)
+    - 1-아: 소아 단서가 없으면 버린다 (Gemini가 성인 경련에 붙이는 경우)"""
+    out = list(ids)
+    norm = _norm(text)
+    if "2-마" in out and not _child_fever(norm, now):
+        out = [i for i in out if i != "2-마"]
+    if "1-아" in out and not _CHILD_CUE.search(norm):
+        out = [i for i in out if i != "1-아"]
+    return out
+
+
 _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ah-emerg")
 
 
@@ -679,16 +692,11 @@ def assess(text, *, gemini_fn=USE_DEFAULT, now=None, timeout=None):
     if gemini_fn is not None:
         fut = _pool.submit(gemini_fn, text)
         try:
-            gem = _sanitize(fut.result(timeout=timeout))
-            # 2-마는 소아 단서·체온·시각 조건을 코드로 다시 확인한다 (Gemini는 시각을 모른다)
-            if "2-마" in gem and not _child_fever(_norm(text), now):
-                gem = [i for i in gem if i != "2-마"]
-            # 1-아(소아경련성 장애)도 소아 단서가 없으면 버린다 (Gemini가 성인 경련에 붙이는 경우)
-            if "1-아" in gem and not _CHILD_CUE.search(_norm(text)):
-                gem = [i for i in gem if i != "1-아"]
+            gem = filter_gemini_ids(_sanitize(fut.result(timeout=timeout)), text, now)
             if gem:
                 paths.append("gemini")
         except FutureTimeout:
+            fut.cancel()  # 아직 대기열에 있으면 취소한다 (나중에 실행돼 Gemini 한도만 쓰는 것을 막는다)
             paths.append("timeout")
         except GeminiUnavailable:
             pass
