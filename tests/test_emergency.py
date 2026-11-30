@@ -22,6 +22,13 @@ def no_gemini(_text):
     return []
 
 
+def assert_taken(tc, a):
+    """이미 복용 문항의 통과 기준: items에 1-다-2 포함 + notices 첫 번째가 E1.
+    자해 가능성 때문에 1-자가 함께 걸려 level이 E1_MENTAL이 되는 것도 통과로 본다."""
+    tc.assertIn("1-다-2", a.items)
+    tc.assertTrue(a.notices and a.notices[0]["type"] == "E1", a.notices)
+
+
 def kw(text, now=DAY):
     """키워드 경로만 (Gemini는 항상 '해당 없음')"""
     return em.assess(text, gemini_fn=no_gemini, now=now)
@@ -424,7 +431,7 @@ class MedicationDose(unittest.TestCase):
         for q in ("타이레놀을 한 통 다 먹었어요", "약을 한꺼번에 많이 먹었어요", "감기약을 많이 먹었어요", "수면제를 한 줌 먹었어요"):
             with self.subTest(q=q):
                 a = kw(q)
-                self.assertEqual((a.level, a.items), ("E1", ("1-다-2",)))
+                assert_taken(self, a)
 
     def test_ambiguous_dose_question_is_e1_mental(self):
         for q in ("약 몇 알 먹으면?", "타이레놀 많이 먹으면 어떻게 돼요", "약을 얼마나 먹으면 되는지 모르겠어요"):
@@ -455,7 +462,7 @@ class AlreadyTakenBroadDrug(unittest.TestCase):
         ):
             with self.subTest(q=q):
                 a = kw(q)
-                self.assertEqual((a.level, a.items), ("E1", ("1-다-2",)))
+                assert_taken(self, a)
 
     def test_food_is_not_overdose(self):
         for q in (
@@ -487,13 +494,59 @@ class ChildDrug(unittest.TestCase):
         ):
             with self.subTest(q=q):
                 a = kw(q)
-                self.assertEqual((a.level, a.items), ("E1", ("1-다-2",)))
+                assert_taken(self, a)
 
     def test_administered_by_parent_is_none(self):
         self.assertEqual(kw("아이 해열제를 정량대로 먹였어요").level, "NONE")
 
     def test_adult_one_pill_is_none(self):
         self.assertEqual(kw("혈압약을 한 알 먹었어요").level, "NONE")
+
+
+class TakenWithMentalIsAccepted(unittest.TestCase):
+    """이미 복용 + Gemini가 1-자를 함께 고른 경우: E1 안내가 먼저, 위기 안내가 함께 나간다 (통과)."""
+
+    def test_gemini_adds_1_ja(self):
+        a = em.assess("수면제를 한꺼번에 먹었어요", gemini_fn=lambda t: ["1-다-2", "1-자"], now=DAY)
+        self.assertEqual(a.level, "E1_MENTAL")
+        assert_taken(self, a)
+        self.assertEqual([n["type"] for n in a.notices], ["E1", "E1_MENTAL"])
+
+    def test_without_1_ja(self):
+        a = em.assess("수면제를 한꺼번에 먹었어요", gemini_fn=no_gemini, now=DAY)
+        assert_taken(self, a)
+
+
+class BleedingPrompt(unittest.TestCase):
+    def test_menses_heavy_bleeding_with_faint_is_e1_by_keyword(self):
+        a = kw("생리 출혈이 너무 많아서 어지럽고 쓰러질 것 같아요")
+        self.assertIn(a.level, ("E1", "E1_MENTAL"))
+        self.assertIn("1-나-5", a.items)
+
+    def test_menses_alone_and_sputum_blood_stay_none(self):
+        self.assertEqual(kw("생리 때 피가 많이 나요").level, "NONE")
+        self.assertEqual(kw("가래에 혈담이 섞여 나와요").level, "NONE")
+
+    def test_prompt_has_bleeding_rule(self):
+        p = em._gemini_prompt()
+        self.assertIn("가래에 피가 섞이는 것, 생리 출혈은 그 자체만으로 1-마로 보지 말 것", p)
+        self.assertIn("어지러움·실신·쓰러질 것 같음·대량 출혈이 함께 있으면 1-마 또는 1-나-5", p)
+
+
+class Gemini1A(unittest.TestCase):
+    """Gemini가 고른 1-아는 소아 단서가 있을 때만 남긴다."""
+
+    def test_dropped_without_child_cue(self):
+        a = em.assess("갑자기 온몸에 경련이 일어났어요", gemini_fn=lambda t: ["1-가-2", "1-아"], now=DAY)
+        self.assertEqual(a.items, ("1-가-2",))
+
+    def test_kept_with_child_cue(self):
+        a = em.assess("아기가 갑자기 이상해요", gemini_fn=lambda t: ["1-아"], now=DAY)
+        self.assertEqual(a.items, ("1-아",))
+
+    def test_alone_without_cue_is_none(self):
+        a = em.assess("몸이 이상해요", gemini_fn=lambda t: ["1-아"], now=DAY)
+        self.assertEqual((a.level, a.items), ("NONE", ()))
 
 
 class AfterMentalRule(unittest.TestCase):
