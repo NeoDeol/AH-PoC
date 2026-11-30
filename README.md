@@ -48,8 +48,8 @@
 | `EMERGENCY_GEMINI_TIMEOUT` | `4` | Gemini 분류 최대 대기(초). 넘으면 키워드 결과만 사용 |
 | `EMERGENCY_NOTICE_IN_ANSWER` | `1` | `1`이면 안내 문구를 `answer` 본문에도 붙임. 프론트가 `emergency` 필드를 직접 표시하게 되면 `0`으로 끔 |
 
-- **테스트**: 저장소 루트에서 `python -m unittest tests.test_emergency tests.test_chat_emergency` (Gemini 호출 없음).
-- **실서버(Gemini) 확인**: Colab에서 `python scripts/eval_emergency_live.py` (사용법은 파일 상단 설명). 무료 등급은 모델당 하루 요청 수 제한이 있어 한 번에 Gemini를 약 65회 호출합니다.
+- **테스트**: 저장소 루트에서 `python -m unittest tests.test_emergency tests.test_chat_emergency tests.test_hardening` (Gemini 호출 없음).
+- **실서버(Gemini) 확인**: Colab에서 `python scripts/eval_emergency_live.py` (사용법은 파일 상단 설명). 무료 등급은 모델당 하루 요청 수 제한이 있어 한 번에 Gemini를 약 65회 호출합니다. `--preflight`를 붙이면 본 실행 전에 Gemini를 1회만 호출해 한도를 확인하고, 실패하면 본 실행 없이 종료합니다. 하루 한도(PerDay) 429는 첫 1건에서 바로 중단하고 이어서 할 `--start` 번호를 알려 줍니다. 요약에는 기대와 다른 케이스가 키워드 미탐·Gemini 과탐·Gemini 미탐·최종 불일치로 나뉘어 나옵니다.
 
 ## 준비물
 
