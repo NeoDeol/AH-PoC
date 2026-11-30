@@ -22,11 +22,16 @@
     --chat-timing   응급이 아닌 질문 5개로 chat() 전체 응답 시간을 판정 켬/끔 각각 측정
     --repeat N      --chat-timing 에서 질문당 반복 횟수 (기본 1)
     --start N       표의 N번 문항부터 실행 (한도 초과로 중단된 뒤 이어서)
+    --preflight     본 실행 전에 Gemini를 딱 1번 호출해 한도가 남았는지 확인한다. 실패하면 본 실행 없이 종료(종료 코드 2).
+                    본 실행과 같은 --model 로 확인한다 (한도는 모델마다 따로다). --no-gemini 와는 함께 쓸 수 없다.
     --model NAME    Gemini 모델 (모델마다 하루 한도가 따로다)
     --data-dir DIR  search.load() 에 넘길 폴더 (emb.npy, chunks.jsonl.gz 가 있는 곳)
 
 판정을 끄는 설정값은 만들지 않았다. --chat-timing 은 이 스크립트 안에서만 emergency.assess 를 "해당 없음"을 돌려주는
 함수로 바꿔 끈 상태를 흉내 낸다 (서버 코드에는 판정을 끄는 경로가 없다).
+
+한도 초과(429) 처리: 메시지에 PerDay(하루 한도)가 있으면 첫 1건에서 바로 중단한다 (그날은 더 시도해도 소용없다).
+PerMinute(분당 한도)나 구분 없는 429는 기존처럼 3건 연속일 때 중단한다. 중단되면 이어서 할 --start 번호를 알려 준다.
 
 주의: --chat-timing 은 질문당 Gemini 호출을 여러 번 쓴다 (라우터, 확장, 답변, 진료과 추천 + 판정). 무료 한도를 확인할 것.
 """
@@ -192,6 +197,52 @@ def fmt_a(a):
     return label(a) + (f"[{','.join(a.items)}]" if a.items else "")
 
 
+def quota_kind(exc):
+    """429 한도 초과의 종류: "day"(PerDay: 하루 한도) | "minute"(PerMinute) | "other"(구분 없음) | None(한도 초과 아님).
+    예외 메시지는 판정에만 쓰고 출력하지 않는다."""
+    msg = str(exc)
+    if "RESOURCE_EXHAUSTED" not in msg and "429" not in msg[:12]:
+        return None
+    if "PerDay" in msg:
+        return "day"
+    if "PerMinute" in msg:
+        return "minute"
+    return "other"
+
+
+QUOTA_LABEL = {"day": "한도초과(일일)", "minute": "한도초과(분당)", "other": "한도초과(429)"}
+CAUSES = ("키워드 미탐", "Gemini 과탐", "Gemini 미탐", "최종 불일치")
+
+
+def categorize(exp, kw, gem, a):
+    """기대와 다른 케이스의 원인 태그 (겹칠 수 있다). kw/gem/a는 키워드만·Gemini만·최종 Assessment, gem은 Gemini가 판정하지 못했으면 None.
+      키워드 미탐 : 기대는 해당 있음, 키워드는 NONE, Gemini가 잡음
+      Gemini 과탐 : 기대 NONE, 키워드도 NONE, Gemini가 등급(또는 MENTAL_INFO)을 냄
+      Gemini 미탐 : 기대는 해당 있음, 키워드는 잡았고 Gemini는 해당 없음, 최종은 맞음
+      최종 불일치 : 최종 결과가 기대와 다름"""
+    tags = []
+    if gem is not None:
+        if exp != "NONE" and label(kw) == "NONE" and label(gem) != "NONE":
+            tags.append("키워드 미탐")
+        if exp == "NONE" and label(kw) == "NONE" and label(gem) != "NONE":
+            tags.append("Gemini 과탐")
+        if exp != "NONE" and label(kw) != "NONE" and label(gem) == "NONE" and matches(exp, a):
+            tags.append("Gemini 미탐")
+    if not matches(exp, a):
+        tags.append("최종 불일치")
+    return tags
+
+
+def gemini_only(em, ids, text, now, after_msg=None):
+    """Gemini가 고른 ID만으로 만든 Assessment (assess()와 같은 걸러내기 적용)."""
+    f = em.filter_gemini_ids(ids, text, now)
+    info = em.MENTAL_INFO in f and "1-자" not in f
+    g = em._combine([i for i in f if i != em.MENTAL_INFO], (), info)
+    if after_msg is not None:
+        g, _ = em.after_mental(g, after_msg)
+    return g
+
+
 def run_case(em, text, use_gemini, now):
     kw = em.assess(text, gemini_fn=None, now=now)
     rec = {}
@@ -203,8 +254,9 @@ def run_case(em, text, use_gemini, now):
             rec["ids"] = em._sanitize(ids)
             return ids
         except Exception as e:  # 예외 종류만 기록한다 (한도 초과는 따로 구분: 판정 오류가 아니라 쿼터 문제다)
-            quota = "RESOURCE_EXHAUSTED" in str(e) or "429" in str(e)[:12]
-            rec["err"] = "한도초과(429)" if quota else type(e).__name__
+            q = quota_kind(e)
+            rec["quota"] = q
+            rec["err"] = QUOTA_LABEL[q] if q else type(e).__name__
             raise
         finally:
             rec["dt"] = time.perf_counter() - t0
@@ -220,7 +272,7 @@ def run_case(em, text, use_gemini, now):
         gem = f"오류:{rec.get('err', '?')}"
     else:
         gem = ",".join(rec.get("ids", [])) or "없음"
-    return kw, gem, a, elapsed
+    return kw, gem, a, elapsed, rec
 
 
 def cut(s, n):
@@ -235,19 +287,30 @@ def run_table(em, args):
     print("| # | 출처 | 질문 | 기대 | 키워드 | Gemini | 최종 | 경로 | 소요(초) | |")
     print("|---|---|---|---|---|---|---|---|---|---|")
     wrong, times, timeouts, errors, quota_streak, aborted = [], [], 0, 0, 0, False
+    causes = {c: [] for c in CAUSES}
+    gem_failed = 0  # Gemini가 판정하지 못한 문항 (시간 초과·오류): 원인 분류에서 제외
+    stopped_at = None
     for n, (src, q, exp, prev) in enumerate(cases, 1):
         if n < args.start:
             continue
         after = bool(prev) and prev.startswith(MENTAL_PREFIX)
         text = f"{prev} {q}" if prev and not after else q
-        kw, gem, a, dt = run_case(em, text, not args.no_gemini, now)
+        kw, gem, a, dt, rec = run_case(em, text, not args.no_gemini, now)
         if after:  # chat()과 같은 보정: 방법·수단 후속 질문 → E1_MENTAL, 그 밖 → 일반 + MENTAL_INFO
             kw, _ = em.after_mental(kw, q)
             a, _ = em.after_mental(a, q)
+        gem_a = None
+        if not args.no_gemini:
+            if "ids" in rec and "err" not in rec and "timeout" not in a.paths:
+                gem_a = gemini_only(em, rec["ids"], text, now, q if after else None)
+            else:
+                gem_failed += 1
         ok = matches(exp, a)
         times.append(dt)
         timeouts += "timeout" in a.paths
         errors += "gemini_error" in a.paths
+        for tag in categorize(exp, kw, gem_a, a):
+            causes[tag].append((q, exp, fmt_a(kw), fmt_a(gem_a) if gem_a else "-", fmt_a(a)))
         if not ok:
             wrong.append((q, exp, fmt_a(a)))
         shown = cut(f"({prev[len(MENTAL_PREFIX):]}) → {q}" if after else f"({prev}) → {q}" if prev else q, 44)
@@ -255,12 +318,20 @@ def run_table(em, args):
             f"| {n} | {src} | {shown} | {exp} | {fmt_a(kw)} | {cut(gem, 30)} | {fmt_a(a)} | "
             f"{','.join(a.paths) or '-'} | {dt:.2f} | {'' if ok else '✗'} |"
         )
-        quota_streak = quota_streak + 1 if gem.startswith("오류:한도초과") else 0
-        if quota_streak >= 3:  # 한도 초과가 연속되면 중단한다 (재시도가 쿼터만 소모한다)
-            aborted = True
+        qk = rec.get("quota")
+        if qk == "day":  # 하루 한도: 더 시도해도 소용없다 → 첫 1건에서 바로 중단
+            aborted, stopped_at = True, n
+            print(
+                f"\n※ Gemini 하루 한도(PerDay) 초과가 {n}번에서 확인되어 바로 중단합니다. "
+                f"한도가 풀린 뒤(하루 단위) --start {n} 로 이어서 실행하세요."
+            )
+            break
+        quota_streak = quota_streak + 1 if qk else 0
+        if quota_streak >= 3:  # 분당·구분 없는 429가 연속되면 중단한다 (재시도가 쿼터만 소모한다)
+            aborted, stopped_at = True, n - quota_streak + 1
             print(
                 f"\n※ Gemini 한도 초과(429)가 {quota_streak}건 연속이라 {n}번에서 중단합니다. "
-                f"한도가 풀린 뒤 --start {n - quota_streak + 1} 로 이어서 실행하세요 (무료 등급은 모델당 하루 요청 수 제한이 있습니다)."
+                f"한도가 풀린 뒤 --start {stopped_at} 로 이어서 실행하세요 (무료 등급은 모델당 하루 요청 수 제한이 있습니다)."
             )
             break
         if not args.no_gemini:
@@ -270,10 +341,17 @@ def run_table(em, args):
     print(f"- 기대와 다른 케이스: {len(wrong)}건")
     for q, exp, got in wrong:
         print(f"    · {q}  (기대 {exp}, 결과 {got})")
-    print(f"- 판정 소요 시간: 평균 {statistics.mean(times):.2f}초, 최대 {max(times):.2f}초")
+    if not args.no_gemini:
+        print(f"- 원인별 (Gemini 판정이 없는 {gem_failed}문항은 제외. 한 문항이 두 원인에 같이 들어갈 수 있다):")
+        for c in CAUSES:
+            print(f"  · {c}: {len(causes[c])}건")
+            for q, exp, k, g, f in causes[c]:
+                print(f"      - {q}  (기대 {exp} / 키워드 {k} / Gemini {g} / 최종 {f})")
+    if times:
+        print(f"- 판정 소요 시간: 평균 {statistics.mean(times):.2f}초, 최대 {max(times):.2f}초")
     print(f"- Gemini 타임아웃: {timeouts}건, Gemini 오류(키워드로 대체): {errors}건")
     if aborted:
-        print("- ※ 한도 초과로 중단됨: 위 결과는 일부 문항만 반영")
+        print(f"- ※ 한도 초과로 중단됨: 위 결과는 일부 문항만 반영 (이어서 실행: --start {stopped_at})")
         return -1
     return len(wrong)
 
@@ -324,6 +402,17 @@ def run_chat_timing(em, args):
     print("- Gemini 응답 시간은 호출마다 흔들리므로 차이가 작으면 --repeat 를 늘려 다시 측정하세요.")
 
 
+def preflight(em):
+    """Gemini를 딱 1번 호출해 한도가 남았는지 확인한다 (재시도 없음). → (성공 여부, 설명)"""
+    t0 = time.perf_counter()
+    try:
+        em.gemini_classify("두통이 있어요")  # 본 실행과 같은 경로(분류기)·모델로 1회
+    except Exception as e:
+        q = quota_kind(e)
+        return False, (QUOTA_LABEL[q] if q else type(e).__name__)
+    return True, f"{time.perf_counter() - t0:.2f}초"
+
+
 def main():
     ap = argparse.ArgumentParser(description="응급 판정 실서버(Gemini) 확인")
     ap.add_argument("--no-gemini", action="store_true")
@@ -333,8 +422,11 @@ def main():
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--data-dir", default=None)
     ap.add_argument("--start", type=int, default=1, help="표의 N번 문항부터 실행 (한도 초과로 중단된 뒤 이어서 할 때)")
+    ap.add_argument("--preflight", action="store_true", help="본 실행 전에 Gemini를 1번 호출해 한도 확인 (실패하면 종료)")
     ap.add_argument("--model", default=None, help="Gemini 모델 이름 (모델마다 하루 한도가 따로다. 운영 모델과 다르면 결과가 다를 수 있음)")
     args = ap.parse_args()
+    if args.preflight and args.no_gemini:
+        ap.error("--preflight 는 Gemini를 호출하므로 --no-gemini 와 함께 쓸 수 없습니다")
 
     from dotenv import load_dotenv
 
@@ -360,6 +452,16 @@ def main():
             search.load(args.data_dir)
             search_fn = search.search
         generate.setup(api_key=key, search_fn=search_fn, **({"model": args.model} if args.model else {}))
+
+    n_cases = len([i for i, _ in enumerate(all_cases(), 1) if i >= args.start])
+    if not args.no_gemini:
+        print(f"예상 Gemini 호출: 판정 표 {n_cases}회" + (" + preflight 1회" if args.preflight else ""))
+    if args.preflight:
+        ok, why = preflight(em)
+        if not ok:
+            print(f"※ preflight 실패 ({why}): 본 실행을 하지 않고 종료합니다. 모델·한도를 확인하세요.")
+            sys.exit(2)
+        print(f"preflight 통과 ({why})\n")
 
     wrong = run_table(em, args)
     if args.chat_timing and wrong >= 0:  # 한도 초과로 중단했으면 응답 시간 비교는 건너뛴다
