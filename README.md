@@ -161,7 +161,7 @@ os.environ["GEMINI_API_KEY"] = userdata.get("geminiapikey")   # 출력하지 않
 !touch tests/__init__.py && python -m unittest discover -s tests -t .      # 테스트 (Gemini 호출 없음)
 
 # 2. 데이터 (Drive → 로컬). 결과 폴더는 results/ 아래 새 폴더
-# 청크 판정 캐시를 쓰려면 PC의 eval/out/judge_gemini-3.5-flash-lite_j1.jsonl 을 아래 results/eval_v2/ 에 올려 둔다 (없어도 실행됨: '답할 수 있었던 비율'만 빠진다)
+# 청크 판정 캐시는 저장소의 eval/data/judge_gemini-3.5-flash-lite_j1.jsonl (식별자·판정값만, 3,125건)을 gate-sweep 이 기본으로 읽는다. 다른 파일은 --judge-cache 로 지정
 OUT = "/content/drive/MyDrive/AH-PoC/results/eval_v2"
 
 # 3. 확장 NONE 평가: 먼저 dry-run 으로 호출 수·비용 확인 → 본 실행 (중간에 끊겨도 같은 명령으로 이어서 한다)
