@@ -48,10 +48,60 @@
 | `EMERGENCY_GEMINI_TIMEOUT` | `4` | Gemini 분류 최대 대기(초). 넘으면 키워드 결과만 사용 |
 | `EMERGENCY_NOTICE_IN_ANSWER` | `1` | `1`이면 안내 문구를 `answer` 본문에도 붙임. 프론트가 `emergency` 필드를 직접 표시하게 되면 `0`으로 끔 |
 
-- **테스트**: 저장소 루트에서 `python -m unittest tests.test_emergency tests.test_chat_emergency tests.test_hardening tests.test_model_tools` (Gemini 호출 없음).
+- **테스트**: 저장소 루트에서 `python -m unittest tests.test_emergency tests.test_chat_emergency tests.test_hardening tests.test_model_tools tests.test_compare_run` (Gemini 호출 없음).
 - **토큰·비용 집계**: `scripts/eval_emergency_live.py`는 Gemini를 켠 실행의 요약에 모델별 호출 수·토큰·추정 비용을 붙인다 (토큰 수만 기록, 질문 원문 없음).
 - **답변 모델 비교**: `scripts/eval_answer_models.py` (Colab, 검색 인덱스 필요). 먼저 `--dry-run`으로 예상 호출 수·비용을 보고, 예상 비용이 `--max-cost`(기본 $5)를 넘으면 실행하지 않는다. `generate.py`는 수정하지 않는다.
 - **실서버(Gemini) 확인**: Colab에서 `python scripts/eval_emergency_live.py` (사용법은 파일 상단 설명). 무료 등급은 모델당 하루 요청 수 제한이 있어 한 번에 Gemini를 약 65회 호출합니다. `--preflight`를 붙이면 본 실행 전에 Gemini를 1회만 호출해 한도를 확인하고, 실패하면 본 실행 없이 종료합니다. 하루 한도(PerDay) 429는 첫 1건에서 바로 중단하고 이어서 할 `--start` 번호를 알려 줍니다. 요약에는 기대와 다른 케이스가 키워드 미탐·Gemini 과탐·Gemini 미탐·최종 불일치로 나뉘어 나옵니다.
+
+### 모델 비교 실행 절차 (Colab, 응급 판정 → 답변 모델)
+
+호출 수·비용은 사전 추정이다 (토큰 수는 가정, 요금은 제3자 인용값). 선결제 8,000원(약 $5.5)이 총 예산이다.
+
+| 단계 | 내용 | 예상 Gemini 호출 | 예상 비용 |
+|---|---|---|---|
+| 1 | 브랜치 받기 · 패키지 설치 · 키 설정(보안 비밀) | 0 | 0 |
+| 2 | 데이터·검색 인덱스 준비 | 0 | 0 |
+| 3 | `--preflight` (모델마다 1회) + 응급 표 2모델 비교 | 2 + 130 = 132 | 약 $0.17 |
+| 4 | 답변 모델 비교 `--dry-run` | 0 | 0 |
+| 5 | 답변 모델 비교 본 실행 (50문항 × 3모델 + 확장 50) | 약 200 (재시도 제외) | 약 $2.2 (상한 $5에서 자동 중단) |
+
+**시연 녹화·이해도 테스트 전에는 반드시 ① AI Studio에서 잔액 확인 ② 아래 `--preflight` 한 번**을 먼저 한다 (잔액이 바닥나면 중간에 실패한다).
+
+```python
+# 1. 브랜치 받기 · 패키지 설치 · 키 (Colab 보안 비밀 GEMINI_API_KEY 를 노트북 접근 허용으로 켜 둔다)
+import os, subprocess
+from google.colab import drive, userdata
+drive.mount("/content/drive")
+REPO = "/content/AH-PoC"
+if not os.path.isdir(f"{REPO}/.git"):
+    subprocess.run(["git", "clone", "https://github.com/NeoDeol/AH-PoC.git", REPO], check=True)
+%cd /content/AH-PoC
+!git fetch origin && git checkout feat/model-eval && git pull --ff-only
+%pip install -q -r backend/requirements.txt
+os.environ["GEMINI_API_KEY"] = userdata.get("GEMINI_API_KEY")   # 값은 출력하지 않는다 (.env 불필요)
+
+# 2. 데이터 (Drive → 로컬 디스크). validation_qa.jsonl 의 Drive 위치는 확인하지 못했다: 아래 경로를 맞춰 수정
+import shutil
+DRIVE_DIR = "/content/drive/MyDrive/AH-PoC"
+os.makedirs("/content/data", exist_ok=True)
+for name in ("emb.npy", "chunks.jsonl.gz", "validation_qa.jsonl"):
+    shutil.copyfile(f"{DRIVE_DIR}/{name}", f"/content/data/{name}")
+# BM25 캐시는 {DRIVE_DIR}/bm25_index 를 쓴다 (없으면 첫 실행에서 만들어지고 시간이 더 걸린다). bge-m3 는 처음 쓸 때 자동 다운로드 (GPU 런타임)
+
+# 3. preflight + 응급 표 2모델 비교 (출력은 화면에만. 파일 저장 없음). --timeout 은 모델 응답 시간을 재기 위해 넉넉하게 둔다
+!python scripts/eval_emergency_live.py --models gemini-3.5-flash-lite,gemini-3.8-flash --preflight --sleep 1 --timeout 15
+
+# 4. 답변 모델 비교: 예상 호출 수·비용만 (Gemini·검색 미사용)
+!python scripts/eval_answer_models.py --qa /content/data/validation_qa.jsonl --dry-run
+
+# 5. 본 실행 (예상 비용이 --max-cost $5 를 넘으면 실행하지 않는다)
+!python scripts/eval_answer_models.py --qa /content/data/validation_qa.jsonl --data-dir /content/data \
+    --bm25-cache /content/drive/MyDrive/AH-PoC/bm25_index --out-dir /content/drive/MyDrive/AH-PoC
+```
+
+`--preflight`만 따로 하고 싶으면 위 3번을 그대로 실행하면 된다 (preflight가 실패하면 표를 돌리지 않고 종료 코드 2로 끝난다).
+
+**선결제 잔액 소진 오류** (확인한 범위): 포럼 보고에 따르면 HTTP 429 `RESOURCE_EXHAUSTED`에 메시지 `Your prepayment credits are depleted. Please go to AI Studio at https://ai.studio/projects to manage your project and billing.` 형태로 온다. Google 공식 문서에서는 이 형태를 확인하지 못했다(**공식 문서상 형태는 미확인**). 잔액이 남아 있는데도 같은 오류가 나는 결제 동기화 보고가 많으므로, 이 오류가 나면 AI Studio의 잔액·프로젝트 연결을 먼저 확인한다. 두 스크립트는 이 오류(메시지에 `prepayment`와 `depleted`가 함께 있을 때)를 PerDay처럼 재시도 없이 즉시 멈추고, 이어서 할 방법(`--start N` 또는 같은 인자로 재실행)을 알려 준다. 다른 모델 호출도 소용없으므로 `--models` 실행은 나머지 모델을 시작하지 않는다.
 
 ## 준비물
 

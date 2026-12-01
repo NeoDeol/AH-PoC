@@ -20,6 +20,7 @@ Pro 는 분당 25회 한도라서 Pro 호출 사이에 2.6초 이상 간격을 �
 
 import argparse
 import json
+import math
 import os
 import random
 import statistics
@@ -78,19 +79,44 @@ def disagreements(rows, models):
     return {q: v for q, v in by.items() if all(m in v for m in models) and len(set(v.values())) > 1}
 
 
+def mcnemar_exact(b, c):
+    """McNemar 정확 검정(양측) p값. b = A만 맞힘, c = B만 맞힘. 둘이 갈린 문항(b+c)만 쓰는 이항 검정(p=0.5)이다."""
+    n = b + c
+    if n == 0:
+        return 1.0
+    k = min(b, c)
+    return min(1.0, 2 * sum(math.comb(n, i) for i in range(k + 1)) / 2**n)
+
+
+def pair_stats(rows, a, b):
+    """같은 문항에서 두 모델을 짝지어 → (공통 문항 수, a 정답률, b 정답률, a만 맞힘, b만 맞힘, p값).
+    보류(검색 단계에서 정해져 둘 다 오답)와 오류가 난 문항은 제외한다."""
+    ra = {r["qa_id"]: r for r in rows if r["model"] == a}
+    rb = {r["qa_id"]: r for r in rows if r["model"] == b}
+    ids = [q for q in ra if q in rb and not ra[q]["abstained"] and not rb[q]["abstained"]
+           and not ra[q].get("error") and not rb[q].get("error")]
+    if not ids:
+        return 0, None, None, 0, 0, 1.0
+    ca = sum(ra[q]["correct"] for q in ids)
+    cb = sum(rb[q]["correct"] for q in ids)
+    only_a = sum(ra[q]["correct"] and not rb[q]["correct"] for q in ids)
+    only_b = sum(rb[q]["correct"] and not ra[q]["correct"] for q in ids)
+    return len(ids), ca / len(ids), cb / len(ids), only_a, only_b, mcnemar_exact(only_a, only_b)
+
+
 def summarize(rows, models, meter=None):
-    print("\n### 요약 (답 번호 파싱 실패는 오답으로 센다. 보류는 검색 단계에서 정해져 모델 사이에 같다)")
+    print("\n### 요약 (답 번호 파싱 실패는 오답으로 센다)")
+    # 보류 비율은 요약에서 뺀다: 객관식 보류(not_answerable / low_score)는 검색 단계에서 정해져 모델이 달라도 같으므로 모델 비교에 정보가 없다.
     n_q = len({r["qa_id"] for r in rows})
     print(f"- 문항 수(모델 전부 답한 것 기준 아님, 기록된 qa_id): {n_q}")
-    print("| 모델 | 문항 | 정답률(보류=오답) | 보류 제외 정답률 | 보류 비율 | 파싱 실패 | 오류 | 답변 호출 평균(초) | 문항당 평균 토큰(입력/출력) | 추정 비용 |")
-    print("|---|---|---|---|---|---|---|---|---|---|")
+    print("| 모델 | 문항 | 정답률(보류=오답) | 보류 제외 정답률 | 파싱 실패 | 오류 | 답변 호출 평균(초) | 문항당 평균 토큰(입력/출력) | 추정 비용 |")
+    print("|---|---|---|---|---|---|---|---|---|")
     for m in models:
         rs = [r for r in rows if r["model"] == m]
         if not rs:
-            print(f"| {m} | 0 | - | - | - | - | - | - | - | - |")
+            print(f"| {m} | 0 | - | - | - | - | - | - | - |")
             continue
         n = len(rs)
-        abst = [r for r in rs if r["abstained"]]
         ans = [r for r in rs if not r["abstained"] and not r.get("error")]
         ok = sum(r["correct"] for r in rs)
         acc_ans = sum(r["correct"] for r in ans) / len(ans) if ans else None
@@ -102,11 +128,24 @@ def summarize(rows, models, meter=None):
         c = gemini_usage.cost_usd(m, tin, tout)
         print(
             f"| {m} | {n} | {ok / n:.1%} ({ok}/{n}) | "
-            f"{'-' if acc_ans is None else f'{acc_ans:.1%}'} ({len(ans)}) | {len(abst) / n:.1%} ({len(abst)}) | {pf} | {err} | "
+            f"{'-' if acc_ans is None else f'{acc_ans:.1%}'} ({len(ans)}) | {pf} | {err} | "
             f"{statistics.mean(dts):.2f} | {tin / n:.0f} / {tout / n:.0f} | {'?' if c is None else f'${c:.4f}'} |"
             if dts else
-            f"| {m} | {n} | {ok / n:.1%} ({ok}/{n}) | - | {len(abst) / n:.1%} ({len(abst)}) | {pf} | {err} | - | {tin / n:.0f} / {tout / n:.0f} | {'?' if c is None else f'${c:.4f}'} |"
+            f"| {m} | {n} | {ok / n:.1%} ({ok}/{n}) | - | {pf} | {err} | - | {tin / n:.0f} / {tout / n:.0f} | {'?' if c is None else f'${c:.4f}'} |"
         )
+    print("\n### 모델 쌍 비교 (보류·오류 문항 제외, McNemar 정확 검정 양측 p값)")
+    print("| 모델 A | 모델 B | 공통 문항 | A 정답률 | B 정답률 | 차이(B−A) | A만 맞힘 | B만 맞힘 | p값 |")
+    print("|---|---|---|---|---|---|---|---|---|")
+    for i, a in enumerate(models):
+        for b in models[i + 1:]:
+            n, pa, pb, oa, ob, p = pair_stats(rows, a, b)
+            if n == 0:
+                print(f"| {a} | {b} | 0 | - | - | - | - | - | - |")
+                continue
+            print(f"| {a} | {b} | {n} | {pa:.1%} | {pb:.1%} | {100 * (pb - pa):+.1f}%p | {oa} | {ob} | {p:.4f} |")
+    print("- 한 문항이 2%p(50문항 기준)라 차이가 작으면 우연일 수 있다. p값은 쌍이 3개라 다중 비교 보정을 하지 않은 값이다 "
+          "(보정하려면 p × 3, 즉 0.05/3 ≈ 0.017 미만일 때만 뚜렷한 차이로 본다).")
+
     dis = disagreements(rows, models)
     print(f"\n- 모델 사이에 정답 여부가 갈린 문항: {len(dis)}개 (O 정답 / X 오답 / 보류)")
     for q, v in sorted(dis.items(), key=lambda kv: str(kv[0])):
@@ -150,9 +189,12 @@ def main():
     if not args.data_dir:
         sys.exit("--data-dir 가 필요합니다 (--dry-run 이 아니면 실제 검색을 씁니다).")
 
-    from dotenv import load_dotenv
+    try:  # 로컬 .env 는 선택이다. Colab에서는 환경변수 GEMINI_API_KEY만으로 동작한다
+        from dotenv import load_dotenv
 
-    load_dotenv(ROOT / ".env")
+        load_dotenv(ROOT / ".env")
+    except ImportError:
+        pass
     key = os.environ.get("GEMINI_API_KEY")
     if not key:
         sys.exit("GEMINI_API_KEY가 없습니다. 환경변수 또는 저장소 루트의 .env로 설정하세요.")
@@ -221,8 +263,11 @@ def main():
                 break
             except Exception as e:  # 예외 종류만 기록한다 (메시지에는 입력이 섞일 수 있다)
                 rec["error"] = type(e).__name__
-                if "PerDay" in str(e):
+                kind = gemini_usage.quota_kind(e)
+                if kind == "day":
                     stop = "하루 한도(PerDay)"
+                elif kind == "credit":
+                    stop = "선결제 잔액 소진(AI Studio에서 잔액·결제 상태 확인)"
             new = meter.rows[before:]
             ans = [x for x in new if x["role"] == "answer"]
             rec["dt"] = ans[-1]["dt"] if ans else None
