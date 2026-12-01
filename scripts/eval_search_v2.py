@@ -22,6 +22,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from collections import Counter
@@ -335,6 +336,36 @@ def sweep_report(groups, sweep, judg=None, dev_qh=None, stab_groups=None):
     return L
 
 
+def default_judge_path(model):
+    """저장소에 넣어 둔 청크 판정 캐시 (식별자·판정값만: qh=질문 sha1, h=청크 sha1, g=0/1/2, qkey)"""
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", model)
+    return ROOT / "eval" / "data" / f"judge_{safe}_{es.JUDGE_PROMPT_VER}.jsonl"
+
+
+def find_judge_cache(a, model):
+    """--judge-cache 가 있으면 그 파일(없으면 오류), 없으면 저장소 기본 위치 → --out-dir 의 옛 위치 순으로 찾는다. → Path | None"""
+    if getattr(a, "judge_cache", None):
+        p = Path(a.judge_cache)
+        if not p.exists():
+            raise SystemExit(f"--judge-cache 파일이 없습니다: {p}")
+        return p
+    for p in (default_judge_path(model), es._judge_cache_path(model)):
+        if p.exists():
+            return p
+    return None
+
+
+def load_judge_file(path):
+    """→ {(qh, h): 판정 0/1/2}"""
+    out = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                d = json.loads(line)
+                out[(d["qh"], d["h"])] = int(d["g"])
+    return out
+
+
 def retrieve_all(a, sets, cache, model):
     """서비스 generate._retrieve 를 그대로 써서 질의마다 (최고 코사인, NONE 여부, 상위 5개 청크 해시)를 얻는다.
     확장은 캐시에서만 읽는다 (Gemini 호출 없음)."""
@@ -382,12 +413,14 @@ def cmd_gate_sweep(a):
         sys.exit(4)
     res = retrieve_all(a, groups_in, cache, model)
     judg = dev_qh = None
-    jp = es._judge_cache_path(model)
-    if jp.exists():
-        judg = es.load_judgments(model)
+    jp = find_judge_cache(a, model)
+    if jp is not None:
+        judg = load_judge_file(jp)
         dev_qh = {k: es.sha1(rec["question"]) for k, _q, rec in load_dev(a)}
+        print(f"[알림] 청크 판정 캐시 {jp} ({len(judg)}건)")
     else:
-        print(f"[알림] 청크 판정 캐시({jp.name})가 --out-dir 에 없어 '답할 수 있었던 비율'은 계산하지 않습니다.")
+        print("[알림] 청크 판정 캐시를 찾지 못해 '답할 수 있었던 비율'은 계산하지 않습니다 "
+              f"(기본 위치 {default_judge_path(model).relative_to(ROOT)}, --judge-cache 로 지정).")
     stab_groups = [[f"s{g['gid']}:{vi}" for vi in range(1 + len(g["variants"]))]
                    for g in es._read_json(es.STABILITY_PATH)["groups"]]
     import generate
@@ -423,6 +456,7 @@ def main(argv=None):
     s.add_argument("--data-dir", default=None, help="검색 데이터 폴더 (emb.npy, chunks.jsonl.gz). --dry-run 에서는 필요 없음")
     s.add_argument("--bm25-cache", default=None)
     s.add_argument("--sweep", type=float, nargs="+", default=DEFAULT_SWEEP)
+    s.add_argument("--judge-cache", default=None, help="청크 판정 캐시 jsonl (기본: eval/data/judge_<모델>_j1.jsonl, 없으면 --out-dir)")
     a = p.parse_args(argv)
     if a.cmd == "gate-sweep" and not a.dry_run and not a.data_dir:
         p.error("gate-sweep 은 --data-dir 가 필요합니다 (--dry-run 은 제외)")

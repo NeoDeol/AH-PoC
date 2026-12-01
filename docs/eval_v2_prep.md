@@ -58,7 +58,7 @@ B의 v2 흐름(확장 → 검색 → MIN_SCORE 보류, `expand_query` 반환값 
 
 ## 4. 재생성 명령 (실제 재생성은 Colab 결과가 나온 뒤)
 
-전제: 아래 명령은 로컬 `eval/out/`(청크 판정 캐시 `judge_*.jsonl`, `gate_sets.json`, 기존 run 파일)과 원본 검증 QA 폴더(`--qa-dir`)가 필요하다. 둘 다 저장소에 없으므로 Colab에서 돌리려면 PC의 `eval/out/`을 Drive에 올려 `eval/out/`으로 복사해 둔다 (`--qa-dir`은 `validation_qa.zip` 압축 해제 폴더. zip 내부 구조는 확인하지 못했다).
+전제: 아래 명령은 로컬 `eval/out/`(`gate_sets.json`, 기존 run 파일. 청크 판정 캐시는 `eval/data/judge_gemini-3.5-flash-lite_j1.jsonl`로 저장소에 있다)과 원본 검증 QA 폴더(`--qa-dir`)가 필요하다. 둘 다 저장소에 없으므로 Colab에서 돌리려면 PC의 `eval/out/`을 Drive에 올려 `eval/out/`으로 복사해 둔다 (`--qa-dir`은 `validation_qa.zip` 압축 해제 폴더. zip 내부 구조는 확인하지 못했다).
 
 ```
 # 1) v2 확장 캐시 (서비스 프롬프트). 필요한 호출 수는 --plan 으로 먼저 확인

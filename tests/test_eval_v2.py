@@ -416,6 +416,57 @@ class SweepReport(unittest.TestCase):
         self.assertIn("판정 캐시 없음", text)
 
 
+class JudgeCacheInRepo(unittest.TestCase):
+    PATH = ROOT / "eval" / "data" / "judge_gemini-3.5-flash-lite_j1.jsonl"
+
+    def test_only_ids_and_labels_no_text(self):
+        n = 0
+        for line in self.PATH.read_text(encoding="utf-8").splitlines():
+            d = json.loads(line)
+            self.assertEqual(set(d), {"qh", "h", "g", "qkey"})
+            self.assertRegex(d["qh"], r"^[0-9a-f]{40}$")
+            self.assertRegex(d["h"], r"^[0-9a-f]{40}$")
+            self.assertIn(d["g"], (0, 1, 2))
+            self.assertRegex(d["qkey"], r"^(esstl|prof):\d+$")
+            n += 1
+        self.assertEqual(n, 3125)
+        self.assertLess(self.PATH.stat().st_size, 10 * 1024 * 1024)
+
+    def test_default_path_and_loader_and_dev_coverage(self):
+        self.assertEqual(v2.default_judge_path("gemini-3.5-flash-lite"), self.PATH)
+        judg = v2.load_judge_file(self.PATH)
+        self.assertEqual(len(judg), 3125)
+        dev = set(json.loads((ROOT / "eval" / "questions.json").read_text(encoding="utf-8"))["dev"])
+        covered = {json.loads(l)["qkey"] for l in self.PATH.read_text(encoding="utf-8").splitlines()}
+        self.assertTrue(dev <= covered)   # dev 100문항 모두 판정이 있다
+
+    def test_find_judge_cache_priority(self):
+        a = types.SimpleNamespace(judge_cache=None)
+        self.assertEqual(v2.find_judge_cache(a, "gemini-3.5-flash-lite"), self.PATH)
+        self.assertIsNone(v2.find_judge_cache(a, "no-such-model"))
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "x.jsonl"
+            f.write_text("", encoding="utf-8")
+            self.assertEqual(v2.find_judge_cache(types.SimpleNamespace(judge_cache=str(f)), "m"), f)
+            with self.assertRaises(SystemExit):
+                v2.find_judge_cache(types.SimpleNamespace(judge_cache=str(Path(d) / "none.jsonl")), "m")
+
+    def test_sweep_works_with_repo_cache_format(self):
+        judg = v2.load_judge_file(self.PATH)
+        (qh, h), g = next(iter(judg.items()))
+        qkey = next(json.loads(l)["qkey"] for l in self.PATH.read_text(encoding="utf-8").splitlines())
+        groups = {"dev": [{"id": qkey, "top": 0.3, "none": False, "hashes": [h]}], "stability": []}
+        text = "\n".join(v2.sweep_report(groups, [0.5], judg, {qkey: qh}))
+        self.assertNotIn("판정 캐시 없음", text)
+        self.assertIn("| 0.50 | 1/1 (100%) |", text)
+
+    def test_cli_accepts_judge_cache_option(self):
+        seen = {}
+        with mock.patch.object(v2, "cmd_gate_sweep", lambda ns: seen.update(jc=ns.judge_cache)):
+            v2.main(["gate-sweep", "--out-dir", "x", "--data-dir", "d", "--judge-cache", "j.jsonl"])
+        self.assertEqual(seen["jc"], "j.jsonl")
+
+
 class NoRawTextInResults(unittest.TestCase):
     def test_gate_sweep_json_has_no_question_text(self):
         res = {"dev": [{"id": "esstl:1", "top": 0.5, "none": False, "hashes": ["abc"]}]}
