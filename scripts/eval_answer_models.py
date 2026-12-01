@@ -23,6 +23,7 @@ import json
 import math
 import os
 import random
+import re
 import statistics
 import sys
 import time
@@ -39,10 +40,12 @@ EXPAND_MODEL = "gemini-3.5-flash-lite"
 MIN_INTERVAL = {"pro": 2.6, "default": 0.1}  # 호출 사이 최소 간격(초). Pro: 분당 25회 한도
 
 # 사전 비용 추정 가정 (실측이 아니다. 실행 후 요약의 실제 토큰 수로 보정할 것)
+# 2026-12-01 Colab 실측(50문항)으로 보정: 답변 입력 평균 약 1,550토큰, 출력 Flash-Lite 44 / 3.8 Flash 201, 확장 입력 약 360·출력 약 30.
+# Pro는 실행된 적이 없어 thinking을 크게 가정한 값이다 (실행 후 요약의 실제 토큰 수로 보정할 것).
 EST = {
-    "expand_in": 300, "expand_out": 80,           # 검색어 확장 (Flash-Lite)
-    "answer_in": 3500,                            # 자료 5개 청크(각 1000자 이내) + 문제
-    "answer_out": {"flash-lite": 10, "3.8-flash": 800, "3.1-pro": 2500},  # 눈에 보이는 출력 + thinking 가정
+    "expand_in": 360, "expand_out": 30,           # 검색어 확장 (Flash-Lite)
+    "answer_in": 1550,                            # 자료 5개 청크 + 문제
+    "answer_out": {"flash-lite": 44, "3.8-flash": 201, "3.1-pro": 2500},  # 눈에 보이는 출력 + thinking
 }
 
 
@@ -72,11 +75,43 @@ def estimate(n, models, expand_model=EXPAND_MODEL):
 
 
 def disagreements(rows, models):
-    """모델 사이에 정답 여부(정답/오답/보류)가 갈린 qa_id → {모델: 'O'|'X'|'보류'}"""
+    """모델 사이에 정답 여부(정답/오답/보류)가 갈린 qa_id → {모델: 'O'|'X'|'보류'}.
+    호출 오류가 난 (문항, 모델)은 뺀다. 남은 모델이 둘 이상인 문항만 비교한다."""
     by = {}
     for r in rows:
+        if r.get("error") or r["model"] not in models:
+            continue
         by.setdefault(r["qa_id"], {})[r["model"]] = "보류" if r["abstained"] else ("O" if r["correct"] else "X")
-    return {q: v for q, v in by.items() if all(m in v for m in models) and len(set(v.values())) > 1}
+    return {q: v for q, v in by.items() if len(v) >= 2 and len(set(v.values())) > 1}
+
+
+def scrub(msg, secrets=()):
+    """오류 메시지를 요약용으로 정리: 키(환경변수 값·AIza... 패턴)와 질문 조각을 지우고 200자로 자른다."""
+    msg = re.sub(r"AIza[0-9A-Za-z_\-]{20,}", "[키 제거]", str(msg))
+    for sec in secrets:
+        if sec and len(sec) >= 8:
+            msg = msg.replace(sec, "[제거]")
+    return re.sub(r"\s+", " ", msg).strip()[:200]
+
+
+def error_info(exc, secrets=()):
+    """오류 종류·HTTP 상태 코드(있으면)·메시지 앞부분. 질문 원문과 키는 넣지 않는다."""
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    return {"error": type(exc).__name__, "status": code if isinstance(code, int) else None,
+            "msg": scrub(exc, secrets)}
+
+
+def print_errors(rows):
+    errs = [r for r in rows if r.get("error")]
+    if not errs:
+        return
+    print(f"\n### 호출 오류 요약 ({len(errs)}건. 종류·HTTP 상태·메시지 앞부분, 질문 원문·키 제외)")
+    groups = {}
+    for r in errs:
+        k = (r["model"], r["error"], r.get("status"), (r.get("msg") or "")[:120])
+        groups[k] = groups.get(k, 0) + 1
+    for (m, typ, st, msg), c in sorted(groups.items(), key=lambda kv: (-kv[1], kv[0][0])):
+        print(f"- {m}: {c}건 | {typ} | HTTP {st if st is not None else '?'} | {msg or '(메시지 없음)'}")
 
 
 def mcnemar_exact(b, c):
@@ -146,19 +181,68 @@ def summarize(rows, models, meter=None):
     print("- 한 문항이 2%p(50문항 기준)라 차이가 작으면 우연일 수 있다. p값은 쌍이 3개라 다중 비교 보정을 하지 않은 값이다 "
           "(보정하려면 p × 3, 즉 0.05/3 ≈ 0.017 미만일 때만 뚜렷한 차이로 본다).")
 
+    print_errors(rows)
     dis = disagreements(rows, models)
-    print(f"\n- 모델 사이에 정답 여부가 갈린 문항: {len(dis)}개 (O 정답 / X 오답 / 보류)")
+    print(f"\n- 모델 사이에 정답 여부가 갈린 문항: {len(dis)}개 (O 정답 / X 오답 / 보류. 호출 오류가 난 모델은 뺀 것)")
     for q, v in sorted(dis.items(), key=lambda kv: str(kv[0])):
-        print(f"    · {q}: " + ", ".join(f"{m} {v[m]}" for m in models))
+        print(f"    · {q}: " + ", ".join(f"{m} {v[m]}" for m in models if m in v))
     if meter is not None:
         for line in meter.summary_lines(n_items=n_q or None, item_label="문항"):
             print(line)
         print("  · 위 비용에는 검색어 확장(Flash-Lite) 호출이 포함된다. 표의 '추정 비용'은 답변 호출만이다.")
 
 
+def load_done(out_path):
+    """이어하기: 결과 파일에서 완료된 (qa_id, 모델) → 행. 오류 행은 완료로 보지 않는다
+    (같은 인자로 다시 실행하면 그 문항만 다시 호출한다). 같은 키가 여러 번 있으면 마지막 것이 이긴다."""
+    done = {}
+    if os.path.exists(out_path):
+        with open(out_path, encoding="utf-8") as f:
+            for line in f:
+                r = json.loads(line)
+                k = (r["qa_id"], r["model"])
+                if r.get("error"):
+                    done.pop(k, None)
+                else:
+                    done[k] = r
+    return done
+
+
+def list_models():
+    """genai 클라이언트의 모델 목록에서 이름에 "pro"가 들어간 것만 출력한다 (Pro 호출이 실패할 때 이름 확인용). → 종료 코드"""
+    try:  # 로컬 .env 는 선택이다. Colab에서는 환경변수 GEMINI_API_KEY만으로 동작한다
+        from dotenv import load_dotenv
+
+        load_dotenv(ROOT / ".env")
+    except ImportError:
+        pass
+    key = os.environ.get("GEMINI_API_KEY")
+    if not key:
+        print("GEMINI_API_KEY가 없습니다. 환경변수 또는 저장소 루트의 .env로 설정하세요.")
+        return 1
+    from google import genai
+
+    try:
+        found = [m for m in genai.Client(api_key=key).models.list() if "pro" in (getattr(m, "name", "") or "").lower()]
+    except Exception as e:  # 예외 종류·HTTP 상태·정리한 메시지만 출력한다 (키 제외)
+        info = error_info(e, (key,))
+        print(f"모델 목록을 가져오지 못했습니다: {info['error']} | HTTP {info['status'] if info['status'] is not None else '?'} | {info['msg']}")
+        return 1
+    if not found:
+        print("이름에 'pro'가 들어간 모델이 목록에 없습니다.")
+        return 0
+    print(f"이름에 'pro'가 들어간 모델 {len(found)}개 (--models 에는 'models/' 를 뗀 이름을 쓴다):")
+    for m in sorted(found, key=lambda x: x.name):
+        acts = getattr(m, "supported_actions", None) or []
+        gen = "generateContent 지원" if "generateContent" in acts else ("지원 동작 정보 없음" if not acts else "generateContent 미지원")
+        print(f"- {m.name.replace('models/', '', 1)} ({getattr(m, 'display_name', '') or '-'}, {gen})")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="답변 모델 비교 (같은 RAG 조건)")
-    ap.add_argument("--qa", required=True, help="validation_qa.jsonl 경로")
+    ap.add_argument("--qa", default=None, help="validation_qa.jsonl 경로 (--list-models 가 아니면 필요)")
+    ap.add_argument("--list-models", action="store_true", help="모델 이름 확인: 사용할 수 있는 모델 중 이름에 pro 가 들어간 것만 출력하고 종료")
     ap.add_argument("--data-dir", help="검색 데이터 폴더 (emb.npy, chunks.jsonl.gz). --dry-run 에서는 필요 없음")
     ap.add_argument("--bm25-cache", default=None)
     ap.add_argument("--out-dir", default=str(ROOT / "eval" / "out"))
@@ -169,6 +253,11 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="예상 호출 수·비용만 출력하고 종료 (Gemini·검색을 쓰지 않는다)")
     args = ap.parse_args()
     models = [m.strip() for m in args.models.split(",") if m.strip()]
+
+    if args.list_models:
+        sys.exit(list_models())
+    if not args.qa:
+        ap.error("--qa 가 필요합니다 (--list-models 는 예외)")
 
     with open(args.qa, encoding="utf-8") as f:
         qa = [json.loads(line) for line in f]
@@ -234,12 +323,7 @@ def main():
     os.makedirs(args.out_dir, exist_ok=True)
     out_path = os.path.join(args.out_dir, "answer_models.jsonl")
     rows = []
-    done = {}
-    if os.path.exists(out_path):
-        with open(out_path, encoding="utf-8") as f:
-            for line in f:
-                r = json.loads(line)
-                done[(r["qa_id"], r["model"])] = r
+    done = load_done(out_path)
     wanted = {(d["qa_id"], m) for d in sample for m in models}
     rows.extend(r for k, r in done.items() if k in wanted)
 
@@ -262,7 +346,7 @@ def main():
                 stop = "예산 상한"
                 break
             except Exception as e:  # 예외 종류만 기록한다 (메시지에는 입력이 섞일 수 있다)
-                rec["error"] = type(e).__name__
+                rec.update(error_info(e, (key, d["question"][:40], d["question"][-40:])))  # 종류·HTTP 상태·정리한 메시지 앞부분 (질문 원문·키 제외)
                 kind = gemini_usage.quota_kind(e)
                 if kind == "day":
                     stop = "하루 한도(PerDay)"
