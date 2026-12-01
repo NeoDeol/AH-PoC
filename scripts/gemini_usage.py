@@ -23,6 +23,24 @@ PRICES = {  # 모델 이름 일부 → (입력, 출력) USD / 100만 토큰. 긴
 RETRY_MARKS = ("429", "500", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "timeout", "timed out", "Timeout")
 
 
+def quota_kind(exc):
+    """429 한도 초과의 종류: "credit"(선결제 잔액 소진) | "day"(PerDay) | "minute"(PerMinute) | "other"(구분 없음) | None(한도 초과 아님).
+    "credit": 포럼 보고에 나온 형태는 HTTP 429 RESOURCE_EXHAUSTED + 메시지 "Your prepayment credits are depleted ..."
+    (Google 공식 문서에서는 확인하지 못했다). 잔액이 남았는데도 나오는 결제 동기화 오류 보고가 많으므로 잔액 화면을 같이 확인할 것.
+    예외 메시지는 판정에만 쓰고 출력하지 않는다."""
+    msg = str(exc)
+    low = msg.lower()
+    if "prepayment" in low and "depleted" in low:
+        return "credit"
+    if "RESOURCE_EXHAUSTED" not in msg and "429" not in msg[:12]:
+        return None
+    if "PerDay" in msg:
+        return "day"
+    if "PerMinute" in msg:
+        return "minute"
+    return "other"
+
+
 def price_of(model):
     for key in sorted(PRICES, key=len, reverse=True):
         if key in model:
@@ -126,8 +144,8 @@ def install(generate, meter, model_for=None, pace=None, sleep=time.sleep, budget
                 r = generate._client.models.generate_content(model=model, contents=prompt, config=cfg)
             except Exception as e:
                 msg = str(e)
-                # PerDay 는 재시도해도 소용없다 (generate._call 보다 보수적인 쪽: 한도만 더 쓰므로 바로 실패)
-                if "PerDay" in msg or not any(c in msg for c in RETRY_MARKS) or i == retries - 1:
+                # PerDay·선결제 잔액 소진은 재시도해도 소용없다 (generate._call 보다 보수적인 쪽: 바로 실패)
+                if quota_kind(e) in ("day", "credit") or not any(c in msg for c in RETRY_MARKS) or i == retries - 1:
                     raise
                 sleep(5 * 2**i)
                 continue
