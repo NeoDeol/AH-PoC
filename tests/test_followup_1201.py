@@ -176,15 +176,46 @@ class HoldoutAndExpectations(unittest.TestCase):
             self.assertIn("3절", basis, q)
         self.assertEqual(set(live.HOLDOUT_BASIS), {q for q, *_ in live.HOLDOUT})
 
-    def test_holdout_questions_differ_from_prompt_examples(self):
+    # 프롬프트 경계 줄에 쓴 단서 낱말. 보류 세트가 이 낱말을 그대로 쓰면 일반화가 아니라 낱말 맞추기를 재는 셈이다.
+    PROMPT_CUES = ("계란 스무", "물 한 병", "과자 한 봉지", "이별", "슬픔", "두통", "어지러", "귀·코", "귀에 물", "코에 물",
+                   "넘어지거나", "부딪혀", "관통상", "다발성", "자고 일어나", "숨이 차", "갑자기", "말을 못", "쉴 수 없",
+                   "공황발작", "계단", "운동", "흉통", "호흡곤란", "정신이 멍")
+    # 사용자가 직접 예로 든 문항은 단서와 겹쳐도 그대로 둔다
+    USER_EXAMPLES = ("고구마 세 개 먹었어요", "헤어져서 마음이 너무 아파요", "수영하고 나서 귀가 먹먹해요")
+
+    def test_holdout_avoids_prompt_cue_words(self):
+        for q, *_ in live.HOLDOUT:
+            if q in self.USER_EXAMPLES:
+                continue
+            for cue in self.PROMPT_CUES:
+                self.assertNotIn(cue, q, f"보류 세트 문항 '{q}' 가 프롬프트 단서 '{cue}' 를 그대로 쓴다")
+        self.assertTrue(all(q in {h[0] for h in live.HOLDOUT} for q in self.USER_EXAMPLES))
         prompt = em._gemini_prompt()
         for q, *_ in live.HOLDOUT:
-            self.assertNotIn(q, prompt, q)
-        examples = ("계란 스무 알", "물 한 병", "이별", "두통", "귀·코에 물", "넘어지거나", "관통상")
-        for q, *_ in live.HOLDOUT:
-            for ex in ("계란 스무 알", "물 한 병", "과자 한 봉지"):
-                self.assertNotIn(ex, q)
-        self.assertTrue(examples)
+            self.assertNotIn(q, prompt)
+
+    def test_cue_check_catches_a_reused_cue(self):
+        # 단서 검사가 실제로 동작하는지: 단서를 쓴 문장은 걸려야 한다
+        self.assertTrue(any(c in "계단 오르면 숨이 좀 차요" for c in self.PROMPT_CUES))
+        self.assertTrue(any(c in "숨이 가빠서 말을 못 하겠어요" for c in self.PROMPT_CUES))
+
+    def test_gemini_decided_risk_items_exist_and_are_marked(self):
+        risky = [q for q, e, _p, _b in live.HOLDOUT if e in ("E1", "E1*", "E1_MENTAL")]
+        gem_only = [q for q in risky if q in live.GEMINI_NEEDED]
+        self.assertGreaterEqual(len(gem_only), 4, "키워드가 못 잡아 Gemini만 판정하는 위험 문항이 있어야 놓침을 잴 수 있다")
+        self.assertGreaterEqual(len(risky) - len(gem_only), 3)  # 키워드가 이미 잡는 위험 문항도 섞는다
+
+    def test_print_holdout_scores_gemini_alone_separately(self):
+        kw_hit = em.assess("죽고 싶어요", gemini_fn=None)
+        none = em.assess("두통이 있어요", gemini_fn=None)
+        q = "더 이상 살고 싶지 않아요"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            live.print_holdout("m", [(1, q, "E1_MENTAL", kw_hit, none)])  # 최종은 키워드 덕에 일치, Gemini 단독은 놓침
+        out = buf.getvalue()
+        self.assertIn("최종 판정(키워드 ∪ Gemini): 일치 1, 놓침 0", out)
+        self.assertIn("Gemini 단독 판정(1문항, 키워드 제외): 일치 0, 놓침 1", out)
+        self.assertIn("[Gemini 놓침]", out)
 
     def test_holdout_included_in_all_cases(self):
         cases = live.all_cases()
@@ -232,7 +263,7 @@ class HoldoutAndExpectations(unittest.TestCase):
             wrong = live.run_table(em, SimpleNamespace(no_gemini=True, start=1, sleep=0))
         out = buf.getvalue()
         self.assertEqual(wrong, 0, out)
-        self.assertIn("보류 세트(16문항", out)
+        self.assertIn(f"보류 세트({len(live.HOLDOUT)}문항", out)
 
     def test_gemini_needed_cases_are_exactly_those_keywords_do_not_reach(self):
         for q, kw_exp in live.GEMINI_NEEDED.items():
