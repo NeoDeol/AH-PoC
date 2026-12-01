@@ -45,13 +45,13 @@
 
 | 이름 | 기본값 | 설명 |
 |---|---|---|
-| `EMERGENCY_GEMINI_TIMEOUT` | `4` | Gemini 분류 최대 대기(초). 넘으면 키워드 결과만 사용 |
+| `EMERGENCY_GEMINI_TIMEOUT` | `3` | Gemini 분류 최대 대기(초). 넘으면 키워드 결과만 사용. 판정 모델은 `gemini-3.5-flash-lite`(호출 p95 0.76초, 2026-12-01 Colab 실측) |
 | `EMERGENCY_NOTICE_IN_ANSWER` | `1` | `1`이면 안내 문구를 `answer` 본문에도 붙임. 프론트가 `emergency` 필드를 직접 표시하게 되면 `0`으로 끔 |
 
-- **테스트**: 저장소 루트에서 `python -m unittest tests.test_emergency tests.test_chat_emergency tests.test_hardening tests.test_model_tools tests.test_compare_run` (Gemini 호출 없음).
+- **테스트**: 저장소 루트에서 `python -m unittest tests.test_emergency tests.test_chat_emergency tests.test_hardening tests.test_model_tools tests.test_compare_run tests.test_followup_1201 tests.test_rerun_reuse` (Gemini 호출 없음).
 - **토큰·비용 집계**: `scripts/eval_emergency_live.py`는 Gemini를 켠 실행의 요약에 모델별 호출 수·토큰·추정 비용을 붙인다 (토큰 수만 기록, 질문 원문 없음).
 - **답변 모델 비교**: `scripts/eval_answer_models.py` (Colab, 검색 인덱스 필요). 먼저 `--dry-run`으로 예상 호출 수·비용을 보고, 예상 비용이 `--max-cost`(기본 $5)를 넘으면 실행하지 않는다. `generate.py`는 수정하지 않는다.
-- **실서버(Gemini) 확인**: Colab에서 `python scripts/eval_emergency_live.py` (사용법은 파일 상단 설명). 무료 등급은 모델당 하루 요청 수 제한이 있어 한 번에 Gemini를 약 65회 호출합니다. `--preflight`를 붙이면 본 실행 전에 Gemini를 1회만 호출해 한도를 확인하고, 실패하면 본 실행 없이 종료합니다. 하루 한도(PerDay) 429는 첫 1건에서 바로 중단하고 이어서 할 `--start` 번호를 알려 줍니다. 요약에는 기대와 다른 케이스가 키워드 미탐·Gemini 과탐·Gemini 미탐·최종 불일치로 나뉘어 나옵니다.
+- **실서버(Gemini) 확인**: Colab에서 `python scripts/eval_emergency_live.py` (사용법은 파일 상단 설명). 무료 등급은 모델당 하루 요청 수 제한이 있어 한 번에 Gemini를 약 86회 호출합니다 (문서 6절 + 오탐·미탐 + 이번 요청 + 프롬프트 단서 낱말을 피한 "보류 세트" 21문항). 보류 세트는 최종 판정(키워드 ∪ Gemini)과 Gemini 단독 판정의 놓침·과탐을 따로 보여 줍니다. `--preflight`를 붙이면 본 실행 전에 Gemini를 1회만 호출해 한도를 확인하고, 실패하면 본 실행 없이 종료합니다. 하루 한도(PerDay) 429는 첫 1건에서 바로 중단하고 이어서 할 `--start` 번호를 알려 줍니다. 요약에는 기대와 다른 케이스가 키워드 미탐·Gemini 과탐·Gemini 미탐·최종 불일치로 나뉘어 나옵니다.
 
 ### 모델 비교 실행 절차 (Colab, 응급 판정 → 답변 모델)
 
@@ -61,14 +61,28 @@
 |---|---|---|---|
 | 1 | 브랜치 받기 · 패키지 설치 · 키 설정(보안 비밀) | 0 | 0 |
 | 2 | 데이터·검색 인덱스 준비 | 0 | 0 |
-| 3 | `--preflight` (모델마다 1회) + 응급 표 2모델 비교 | 2 + 130 = 132 | 약 $0.17 |
-| 4 | 답변 모델 비교 `--dry-run` | 0 | 0 |
-| 5 | 답변 모델 비교 본 실행 (50문항 × 3모델 + 확장 50) | 약 200 (재시도 제외) | 약 $2.2 (상한 $5에서 자동 중단) |
+| 3 | 응급 표 재확인 (Flash-Lite, 프롬프트 보완 + 보류 세트 포함 86문항) `--preflight` 1회 포함 | 1 + 86 = 87 | 약 $0.05 |
+| 4 | 답변 모델 비교 `--dry-run` (200문항 Flash-Lite vs 3.8 Flash) | 0 | 0 (예상 약 $0.54 출력) |
+| 5 | 답변 모델 비교 본 실행 (200문항, 확장 200 + 답변 400, 새 결과 폴더) | 약 600 (재시도 제외) | 약 $0.5 (실측 토큰 기준. `--max-cost 3`에서 자동 중단) |
+| 6 | Pro 모델 이름 확인 `--list-models` | 0 (모델 목록 조회만) | 0 |
+| 7 | 3모델 50문항 (새 결과 폴더: 세 모델이 같은 검색어·청크를 쓰도록 한 프로세스에서 모두 새로 호출, 확장 50 + 답변 150) | 약 200 | 약 $1.8 (Pro thinking 가정. `--max-cost 3`에서 자동 중단) |
 
-**시연 녹화·이해도 테스트 전에는 반드시 ① AI Studio에서 잔액 확인 ② 아래 `--preflight` 한 번**을 먼저 한다 (잔액이 바닥나면 중간에 실패한다).
+비용은 사전 추정이다 (답변 토큰은 2026-12-01 Colab 실측값으로 보정, Pro는 실행된 적이 없어 thinking 2,500토큰 가정, 요금은 제3자 인용값). 선결제 8,000원(약 $5.5)이 총 예산이다.
+
+**실행 기록**: 2026-12-01에 이 절차를 Colab(T4)에서 실행한 노트북은 [notebooks/model_eval_20261201.ipynb](notebooks/model_eval_20261201.ipynb)다 (진행 로그를 지우고 결과 표·요약·p값·토큰·비용만 남김). 이 실행으로 응급 판정 모델 Flash-Lite·타임아웃 3초, 답변 모델 Flash-Lite로 정했고 Pro는 쓰지 않기로 했다.
+
+**시연 녹화·이해도 테스트 전에는 반드시 ① AI Studio에서 잔액 확인 ② 아래 `--preflight` 한 번**을 먼저 한다 (잔액이 바닥나면 중간에 실패한다). 응급 표 재확인(3번)이 이 preflight를 겸한다.
+
+**시연 녹화 전 질문 점검 (3회 반복 판정)**: Gemini 판정은 temperature 0이어도 호출마다 조금 달라질 수 있다 (2026-12-01 재실행에서 5·32번 등이 E1 → E1-정신으로 바뀜). 같은 질문에 녹화본과 다른 안내가 나오지 않도록, 녹화할 질문을 미리 3회씩 판정해 **최종 등급이 매번 기대 범위 안인지** 확인한다. 질문별 결과 캐시는 두지 않는다 (사용자 입력 원문을 메모리에 오래 두지 않는 원칙).
+1. 녹화할 질문을 파일로 만든다 (UTF-8, 한 줄에 `질문 | 기대 등급`, `#` 줄은 무시). 기대 등급은 `E1`, `E1*`(이미 복용), `E2`, `E1_MENTAL`, `MENTAL_INFO`, `NONE`, `NONE/E1_MENTAL` 중 하나다 (문서 6절 표기 "해당 없음", "E1-정신"도 가능). 이 파일은 저장소의 `docs/demo_questions.txt`로 커밋해 두고, 재녹화할 때 같은 질문으로 다시 점검한다. 직접 만든 시연용 문장만 넣고 실제 사용자 질문은 섞지 않는다.
+2. 실행한다 (질문 수 × 3회 + preflight 1회 호출. 질문 10개면 31회, 몇 센트):
+   ```
+   !python scripts/eval_emergency_live.py --questions docs/demo_questions.txt --repeat 3 --preflight --sleep 1 --timeout 3
+   ```
+3. 결과 표의 마지막 열을 본다. `안정`은 3회 모두 같은 최종 등급이다. `허용 범위 안에서 변동`은 매번 기대 안이지만 회차마다 달라진 것이므로 녹화에 쓸 안내를 정하거나 질문을 바꾼다. `✗ 기대 밖 N/3회`가 한 번이라도 있으면 그 질문은 녹화에 쓰지 않는다 (종료 코드 1). 질문은 stdout에만 나오고 파일로 저장하지 않는다 (노트북 출력에는 남는다).
 
 ```python
-# 1. 브랜치 받기 · 패키지 설치 · 키 (Colab 보안 비밀 GEMINI_API_KEY 를 노트북 접근 허용으로 켜 둔다)
+# 1. 브랜치 받기 · 패키지 설치 · 키 (Colab 보안 비밀을 노트북 접근 허용으로 켜 둔다. 비밀 이름은 본인이 만든 이름으로 바꾼다)
 import os, subprocess
 from google.colab import drive, userdata
 drive.mount("/content/drive")
@@ -78,28 +92,51 @@ if not os.path.isdir(f"{REPO}/.git"):
 %cd /content/AH-PoC
 !git fetch origin && git checkout feat/model-eval && git pull --ff-only
 %pip install -q -r backend/requirements.txt
-os.environ["GEMINI_API_KEY"] = userdata.get("GEMINI_API_KEY")   # 값은 출력하지 않는다 (.env 불필요)
+os.environ["GEMINI_API_KEY"] = userdata.get("geminiapikey")   # 값은 출력하지 않는다 (.env 불필요)
 
-# 2. 데이터 (Drive → 로컬 디스크). validation_qa.jsonl 의 Drive 위치는 확인하지 못했다: 아래 경로를 맞춰 수정
+# 2. 데이터 (Drive → 로컬 디스크). 2026-12-01 Colab에서 /content/drive/MyDrive/AH-PoC 에 아래 세 파일이 있는 것을 확인했다
 import shutil
 DRIVE_DIR = "/content/drive/MyDrive/AH-PoC"
 os.makedirs("/content/data", exist_ok=True)
 for name in ("emb.npy", "chunks.jsonl.gz", "validation_qa.jsonl"):
     shutil.copyfile(f"{DRIVE_DIR}/{name}", f"/content/data/{name}")
-# BM25 캐시는 {DRIVE_DIR}/bm25_index 를 쓴다 (없으면 첫 실행에서 만들어지고 시간이 더 걸린다). bge-m3 는 처음 쓸 때 자동 다운로드 (GPU 런타임)
+# BM25 캐시: 아래 --bm25-cache 에는 항상 {DRIVE_DIR}/bm25_index 를 쓴다. search.py 가 형태소 토크나이저 버전을 붙여
+# {DRIVE_DIR}/bm25_index_k1v 를 읽고 쓰므로 (2026-12-01 로그: "BM25 캐시 저장: .../bm25_index_k1v"), 이미 만든 캐시를 다시 쓴다.
+# bm25_index_k1v 를 직접 넘기면 bm25_index_k1v_k1v 가 되어 캐시를 못 찾고 약 27분 걸려 다시 만든다. 주의!
 
-# 3. preflight + 응급 표 2모델 비교 (출력은 화면에만. 파일 저장 없음). --timeout 은 모델 응답 시간을 재기 위해 넉넉하게 둔다
-!python scripts/eval_emergency_live.py --models gemini-3.5-flash-lite,gemini-3.8-flash --preflight --sleep 1 --timeout 15
+# 3. 응급 표 재확인: Flash-Lite, 서버 기본 제한 시간(3초)과 같게. preflight 통과 후 81문항 (출력은 화면에만, 파일 저장 없음)
+!python scripts/eval_emergency_live.py --models gemini-3.5-flash-lite --preflight --sleep 1 --timeout 3
 
-# 4. 답변 모델 비교: 예상 호출 수·비용만 (Gemini·검색 미사용)
-!python scripts/eval_answer_models.py --qa /content/data/validation_qa.jsonl --dry-run
+# 4. 답변 모델 비교 (200문항, Flash-Lite vs 3.8 Flash): 예상 호출 수·비용만 (Gemini·검색 미사용)
+!python scripts/eval_answer_models.py --qa /content/data/validation_qa.jsonl --n 200 \
+    --models gemini-3.5-flash-lite,gemini-3.8-flash --max-cost 3 --dry-run
 
-# 5. 본 실행 (예상 비용이 --max-cost $5 를 넘으면 실행하지 않는다)
-!python scripts/eval_answer_models.py --qa /content/data/validation_qa.jsonl --data-dir /content/data \
-    --bm25-cache /content/drive/MyDrive/AH-PoC/bm25_index --out-dir /content/drive/MyDrive/AH-PoC
+# 5. 본 실행 (예상 비용이 --max-cost $3 를 넘으면 실행하지 않는다. 중간에 끊겨도 같은 인자로 다시 실행하면 이어서 한다)
+#    --out-dir 은 새 폴더: 이전 50문항 결과(answer_models.jsonl)와 섞이지 않게 한다 (같은 프로세스의 같은 검색어·청크로 비교하기 위해)
+!python scripts/eval_answer_models.py --qa /content/data/validation_qa.jsonl --n 200 \
+    --models gemini-3.5-flash-lite,gemini-3.8-flash --max-cost 3 \
+    --data-dir /content/data --bm25-cache /content/drive/MyDrive/AH-PoC/bm25_index --out-dir /content/drive/MyDrive/AH-PoC/answer_200
+
+# 6. Pro 모델 이름 확인 (이름에 pro 가 들어간 모델만 출력). 2026-12-01 실행에서 gemini-3.1-pro 호출 45건이 모두 오류였다
+!python scripts/eval_answer_models.py --list-models
+# → 출력된 이름 중 3.1 Pro 에 해당하는 것을 아래 <PRO> 에 넣는다 (예: gemini-3.1-pro-preview 처럼 'models/' 를 뗀 이름)
+
+# 7. Pro 포함 3모델 50문항 (--n 50 --seed 0 은 이전과 같은 50문항).
+#    --out-dir 을 새 폴더로 준다: 이전 결과를 재사용하면 Flash-Lite·3.8 Flash 는 이전 프로세스의 검색어·청크, Pro 는 이번 프로세스의 것이라
+#    "같은 RAG 조건"이 깨진다. 새 폴더면 세 모델이 한 프로세스에서 같은 확장 결과를 쓴다. 요약에 오류 종류·HTTP 상태·메시지가 나온다.
+!python scripts/eval_answer_models.py --qa /content/data/validation_qa.jsonl --n 50 \
+    --models gemini-3.5-flash-lite,gemini-3.8-flash,<PRO> --max-cost 3 --dry-run
+!python scripts/eval_answer_models.py --qa /content/data/validation_qa.jsonl --n 50 \
+    --models gemini-3.5-flash-lite,gemini-3.8-flash,<PRO> --max-cost 3 \
+    --data-dir /content/data --bm25-cache /content/drive/MyDrive/AH-PoC/bm25_index --out-dir /content/drive/MyDrive/AH-PoC/answer_pro50
 ```
 
-`--preflight`만 따로 하고 싶으면 위 3번을 그대로 실행하면 된다 (preflight가 실패하면 표를 돌리지 않고 종료 코드 2로 끝난다).
+참고
+- `--preflight`만 따로 하고 싶으면 위 3번을 그대로 실행하면 된다 (preflight가 실패하면 표를 돌리지 않고 종료 코드 2로 끝난다).
+- 같은 `--out-dir`로 다시 실행하면 이어서 한다. 시작할 때 "이전 기록 N건 재사용 …"을 출력하고, 이전에 오류 난 행은 다시 호출한다. 검색어 확장은 `--out-dir`의 `expansions.jsonl`(qa_id별, 질문 원문 없음)에 저장해 오류 행 재시도 때도 같은 검색어를 쓴다 (이 파일이 없던 예전 폴더는 재확장한다). 재사용만 한 실행은 토큰·비용 집계가 비고 진행 누적이 $0.000으로 나온다.
+- 7번은 이전 결과를 쓰지 않고 3모델을 새로 돌린다. Flash-Lite·3.8 Flash 답변을 다시 호출하는 비용(약 $0.13)이 더 들지만 비교 조건이 같아진다.
+- 응급 표 모델 비교가 다시 필요하면 `--models gemini-3.5-flash-lite,gemini-3.8-flash --preflight --timeout 15`.
+- 같은 문항의 오류 난 행은 결과 파일에서 "완료"로 세지 않으므로, 같은 인자로 다시 실행하면 그 문항만 다시 호출한다.
 
 **선결제 잔액 소진 오류** (확인한 범위): 포럼 보고에 따르면 HTTP 429 `RESOURCE_EXHAUSTED`에 메시지 `Your prepayment credits are depleted. Please go to AI Studio at https://ai.studio/projects to manage your project and billing.` 형태로 온다. Google 공식 문서에서는 이 형태를 확인하지 못했다(**공식 문서상 형태는 미확인**). 잔액이 남아 있는데도 같은 오류가 나는 결제 동기화 보고가 많으므로, 이 오류가 나면 AI Studio의 잔액·프로젝트 연결을 먼저 확인한다. 두 스크립트는 이 오류(메시지에 `prepayment`와 `depleted`가 함께 있을 때)를 PerDay처럼 재시도 없이 즉시 멈추고, 이어서 할 방법(`--start N` 또는 같은 인자로 재실행)을 알려 준다. 다른 모델 호출도 소용없으므로 `--models` 실행은 나머지 모델을 시작하지 않는다.
 
