@@ -18,6 +18,11 @@ if str(ROOT) not in sys.path:
 from scripts import eval_answer_models as eam  # noqa: E402
 from scripts import gemini_usage as gu  # noqa: E402
 
+_spec = importlib.util.spec_from_file_location("live_count", ROOT / "scripts" / "eval_emergency_live.py")
+_live = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_live)
+N = len(_live.all_cases())  # 표 문항 수 (문서 6절 + 오탐·미탐 + 이번 요청 + 보류 세트)
+
 CREDIT_MSG = ("429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'Your prepayment credits are depleted. "
               "Please go to AI Studio at https://ai.studio/projects to manage your project and billing.', "
               "'status': 'RESOURCE_EXHAUSTED'}}")
@@ -139,7 +144,7 @@ class CompareRun(unittest.TestCase):
     def test_two_models_one_table(self):
         code, out, err, calls = self.run_live(
             ["--models", "gemini-3.5-flash-lite,gemini-3.8-flash", "--preflight", "--sleep", "0", "--timeout", "10"], self.ok_handler)
-        self.assertIn("예상 Gemini 호출: 판정 표 65회 × 모델 2개 = 130회 + preflight 2회", out)
+        self.assertIn(f"예상 Gemini 호출: 판정 표 {N}회 × 모델 2개 = {2 * N}회 + preflight 2회", out)
         self.assertIn("예상 비용 약 $", out)
         self.assertIn("preflight 통과 (gemini-3.5-flash-lite", out)
         self.assertIn("3.5-flash-lite Gemini | 3.5-flash-lite 최종", out)
@@ -148,12 +153,12 @@ class CompareRun(unittest.TestCase):
         self.assertIn("EMERGENCY_GEMINI_TIMEOUT 제안", out)
         self.assertIn("제안 EMERGENCY_GEMINI_TIMEOUT = ", out)
         for nm in ("gemini-3.5-flash-lite", "gemini-3.8-flash"):
-            self.assertIn(f"**{nm}** (문항 65개)", out)
+            self.assertIn(f"**{nm}** (문항 {N}개)", out)
         self.assertIn("키워드 미탐", out)
         self.assertIn("토큰 사용량", out)
         self.assertIn("전체 추정 비용 합계", out)
-        self.assertEqual(calls.count("gemini-3.5-flash-lite"), 66)  # 65 + preflight
-        self.assertEqual(calls.count("gemini-3.8-flash"), 66)
+        self.assertEqual(calls.count("gemini-3.5-flash-lite"), N + 1)  # 표 + preflight
+        self.assertEqual(calls.count("gemini-3.8-flash"), N + 1)
         self.assertIn(code, (0, 1))
         self.assertNotIn("chat() 전체 응답 시간", out)
 
@@ -217,7 +222,7 @@ class CompareRun(unittest.TestCase):
             code, out, err, calls = self.run_live(
                 ["--models", "gemini-3.5-flash-lite", "--sleep", "0", "--timeout", "10"], self.ok_handler)
         self.assertIn(code, (0, 1))
-        self.assertEqual(len(calls), 65)
+        self.assertEqual(len(calls), N)
 
     def test_no_key_printed_in_sources(self):
         # 정적 확인: 스크립트가 키 변수를 print/로그로 내보내는 줄이 없다
