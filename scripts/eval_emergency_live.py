@@ -51,6 +51,10 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts import gemini_usage  # noqa: E402  호출별 토큰 수 집계 (질문 원문은 기록하지 않는다)
+
+METER = None  # main()이 Gemini를 켠 실행에서만 만든다
+
 DOC = ROOT / "docs" / "emergency_criteria_v1.md"
 
 # ---------------------------------------------------------------------------
@@ -350,6 +354,9 @@ def run_table(em, args):
     if times:
         print(f"- 판정 소요 시간: 평균 {statistics.mean(times):.2f}초, 최대 {max(times):.2f}초")
     print(f"- Gemini 타임아웃: {timeouts}건, Gemini 오류(키워드로 대체): {errors}건")
+    if METER is not None:
+        for line in METER.summary_lines(n_items=len(times) or None):
+            print(line)
     if aborted:
         print(f"- ※ 한도 초과로 중단됨: 위 결과는 일부 문항만 반영 (이어서 실행: --start {stopped_at})")
         return -1
@@ -452,6 +459,10 @@ def main():
             search.load(args.data_dir)
             search_fn = search.search
         generate.setup(api_key=key, search_fn=search_fn, **({"model": args.model} if args.model else {}))
+        if not args.no_gemini:
+            global METER
+            METER = gemini_usage.Meter()
+            gemini_usage.install(generate, METER)  # 호출마다 usage_metadata(토큰 수)만 모은다
 
     n_cases = len([i for i, _ in enumerate(all_cases(), 1) if i >= args.start])
     if not args.no_gemini:
