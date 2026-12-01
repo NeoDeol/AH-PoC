@@ -51,7 +51,7 @@
 - **테스트**: 저장소 루트에서 `python -m unittest tests.test_emergency tests.test_chat_emergency tests.test_hardening tests.test_model_tools tests.test_compare_run tests.test_followup_1201` (Gemini 호출 없음).
 - **토큰·비용 집계**: `scripts/eval_emergency_live.py`는 Gemini를 켠 실행의 요약에 모델별 호출 수·토큰·추정 비용을 붙인다 (토큰 수만 기록, 질문 원문 없음).
 - **답변 모델 비교**: `scripts/eval_answer_models.py` (Colab, 검색 인덱스 필요). 먼저 `--dry-run`으로 예상 호출 수·비용을 보고, 예상 비용이 `--max-cost`(기본 $5)를 넘으면 실행하지 않는다. `generate.py`는 수정하지 않는다.
-- **실서버(Gemini) 확인**: Colab에서 `python scripts/eval_emergency_live.py` (사용법은 파일 상단 설명). 무료 등급은 모델당 하루 요청 수 제한이 있어 한 번에 Gemini를 약 81회 호출합니다 (문서 6절 + 오탐·미탐 + 이번 요청 + 프롬프트 예시와 다른 표현의 "보류 세트" 16문항). `--preflight`를 붙이면 본 실행 전에 Gemini를 1회만 호출해 한도를 확인하고, 실패하면 본 실행 없이 종료합니다. 하루 한도(PerDay) 429는 첫 1건에서 바로 중단하고 이어서 할 `--start` 번호를 알려 줍니다. 요약에는 기대와 다른 케이스가 키워드 미탐·Gemini 과탐·Gemini 미탐·최종 불일치로 나뉘어 나옵니다.
+- **실서버(Gemini) 확인**: Colab에서 `python scripts/eval_emergency_live.py` (사용법은 파일 상단 설명). 무료 등급은 모델당 하루 요청 수 제한이 있어 한 번에 Gemini를 약 86회 호출합니다 (문서 6절 + 오탐·미탐 + 이번 요청 + 프롬프트 단서 낱말을 피한 "보류 세트" 21문항). 보류 세트는 최종 판정(키워드 ∪ Gemini)과 Gemini 단독 판정의 놓침·과탐을 따로 보여 줍니다. `--preflight`를 붙이면 본 실행 전에 Gemini를 1회만 호출해 한도를 확인하고, 실패하면 본 실행 없이 종료합니다. 하루 한도(PerDay) 429는 첫 1건에서 바로 중단하고 이어서 할 `--start` 번호를 알려 줍니다. 요약에는 기대와 다른 케이스가 키워드 미탐·Gemini 과탐·Gemini 미탐·최종 불일치로 나뉘어 나옵니다.
 
 ### 모델 비교 실행 절차 (Colab, 응급 판정 → 답변 모델)
 
@@ -61,11 +61,11 @@
 |---|---|---|---|
 | 1 | 브랜치 받기 · 패키지 설치 · 키 설정(보안 비밀) | 0 | 0 |
 | 2 | 데이터·검색 인덱스 준비 | 0 | 0 |
-| 3 | 응급 표 재확인 (Flash-Lite, 프롬프트 보완 + 보류 세트 포함 81문항) `--preflight` 1회 포함 | 1 + 81 = 82 | 약 $0.05 |
+| 3 | 응급 표 재확인 (Flash-Lite, 프롬프트 보완 + 보류 세트 포함 86문항) `--preflight` 1회 포함 | 1 + 86 = 87 | 약 $0.05 |
 | 4 | 답변 모델 비교 `--dry-run` (200문항 Flash-Lite vs 3.8 Flash) | 0 | 0 (예상 약 $0.54 출력) |
-| 5 | 답변 모델 비교 본 실행 (200문항, 확장 200 + 답변 400) | 약 600 (재시도 제외) | 약 $0.5 (실측 토큰 기준. `--max-cost 3`에서 자동 중단) |
+| 5 | 답변 모델 비교 본 실행 (200문항, 확장 200 + 답변 400, 새 결과 폴더) | 약 600 (재시도 제외) | 약 $0.5 (실측 토큰 기준. `--max-cost 3`에서 자동 중단) |
 | 6 | Pro 모델 이름 확인 `--list-models` | 0 (모델 목록 조회만) | 0 |
-| 7 | Pro 50문항 (이전 50문항 결과를 이어서 쓰므로 새 호출은 Pro 50 + 확장 50 + 오류 났던 3.8 Flash 재시도) | 약 100 | 약 $1.7 (Pro thinking 가정. `--max-cost 3`에서 자동 중단) |
+| 7 | 3모델 50문항 (새 결과 폴더: 세 모델이 같은 검색어·청크를 쓰도록 한 프로세스에서 모두 새로 호출, 확장 50 + 답변 150) | 약 200 | 약 $1.8 (Pro thinking 가정. `--max-cost 3`에서 자동 중단) |
 
 비용은 사전 추정이다 (답변 토큰은 2026-12-01 Colab 실측값으로 보정, Pro는 실행된 적이 없어 thinking 2,500토큰 가정, 요금은 제3자 인용값). 선결제 8,000원(약 $5.5)이 총 예산이다.
 
@@ -102,26 +102,28 @@ for name in ("emb.npy", "chunks.jsonl.gz", "validation_qa.jsonl"):
     --models gemini-3.5-flash-lite,gemini-3.8-flash --max-cost 3 --dry-run
 
 # 5. 본 실행 (예상 비용이 --max-cost $3 를 넘으면 실행하지 않는다. 중간에 끊겨도 같은 인자로 다시 실행하면 이어서 한다)
+#    --out-dir 은 새 폴더: 이전 50문항 결과(answer_models.jsonl)와 섞이지 않게 한다 (같은 프로세스의 같은 검색어·청크로 비교하기 위해)
 !python scripts/eval_answer_models.py --qa /content/data/validation_qa.jsonl --n 200 \
     --models gemini-3.5-flash-lite,gemini-3.8-flash --max-cost 3 \
-    --data-dir /content/data --bm25-cache /content/drive/MyDrive/AH-PoC/bm25_index --out-dir /content/drive/MyDrive/AH-PoC
+    --data-dir /content/data --bm25-cache /content/drive/MyDrive/AH-PoC/bm25_index --out-dir /content/drive/MyDrive/AH-PoC/answer_200
 
 # 6. Pro 모델 이름 확인 (이름에 pro 가 들어간 모델만 출력). 2026-12-01 실행에서 gemini-3.1-pro 호출 45건이 모두 오류였다
 !python scripts/eval_answer_models.py --list-models
 # → 출력된 이름 중 3.1 Pro 에 해당하는 것을 아래 <PRO> 에 넣는다 (예: gemini-3.1-pro-preview 처럼 'models/' 를 뗀 이름)
 
-# 7. Pro 50문항만 별도로 (--n 50 --seed 0 은 이전 50문항과 같은 문항. 이전 결과가 Drive 의 answer_models.jsonl 에 있으면
-#    Flash-Lite·3.8 Flash 결과는 다시 호출하지 않고 Pro(와 오류 났던 3.8 Flash 1건)만 호출한다. 요약에 오류 종류·HTTP 상태·메시지가 나온다)
+# 7. Pro 포함 3모델 50문항 (--n 50 --seed 0 은 이전과 같은 50문항).
+#    --out-dir 을 새 폴더로 준다: 이전 결과를 재사용하면 Flash-Lite·3.8 Flash 는 이전 프로세스의 검색어·청크, Pro 는 이번 프로세스의 것이라
+#    "같은 RAG 조건"이 깨진다. 새 폴더면 세 모델이 한 프로세스에서 같은 확장 결과를 쓴다. 요약에 오류 종류·HTTP 상태·메시지가 나온다.
 !python scripts/eval_answer_models.py --qa /content/data/validation_qa.jsonl --n 50 \
     --models gemini-3.5-flash-lite,gemini-3.8-flash,<PRO> --max-cost 3 --dry-run
 !python scripts/eval_answer_models.py --qa /content/data/validation_qa.jsonl --n 50 \
     --models gemini-3.5-flash-lite,gemini-3.8-flash,<PRO> --max-cost 3 \
-    --data-dir /content/data --bm25-cache /content/drive/MyDrive/AH-PoC/bm25_index --out-dir /content/drive/MyDrive/AH-PoC
+    --data-dir /content/data --bm25-cache /content/drive/MyDrive/AH-PoC/bm25_index --out-dir /content/drive/MyDrive/AH-PoC/answer_pro50
 ```
 
 참고
 - `--preflight`만 따로 하고 싶으면 위 3번을 그대로 실행하면 된다 (preflight가 실패하면 표를 돌리지 않고 종료 코드 2로 끝난다).
-- 7번 dry-run이 출력하는 예상 비용은 세 모델 전체($1.8 안팎)이고, 실제 새 호출은 Pro 50회 + 검색어 확장 50회 정도다 (이전 결과 재사용).
+- 7번은 이전 결과를 쓰지 않고 3모델을 새로 돌린다. Flash-Lite·3.8 Flash 답변을 다시 호출하는 비용(약 $0.13)이 더 들지만 비교 조건이 같아진다.
 - 응급 표 모델 비교가 다시 필요하면 `--models gemini-3.5-flash-lite,gemini-3.8-flash --preflight --timeout 15`.
 - 같은 문항의 오류 난 행은 결과 파일에서 "완료"로 세지 않으므로, 같은 인자로 다시 실행하면 그 문항만 다시 호출한다.
 

@@ -138,31 +138,41 @@ THIS_ROUND = [
 HOLDOUT = [
     # 과탐 확인 (해당 없음)
     ("고구마 세 개 먹었어요", "NONE", None, "음식 수량은 1-다-2 아님: 3절 \"이미 복용\" 판정 ④ (음식·음료 낱말 제외)"),
+    ("치킨 두 마리를 혼자 다 먹었어요", "NONE", None, "음식의 큰 수량도 1-다-2 아님: 3절 \"이미 복용\" 판정 ④"),
     ("헤어져서 마음이 너무 아파요", "NONE", None, "감정 맥락은 1-나-3 제외(3절 1-나-3), 1-자는 자해·죽음 의도 표현이 있을 때만(3절 1-자)"),
     ("수영하고 나서 귀가 먹먹해요", "NONE", None, "귀에 물은 2-사(제거술이 필요한 이물) 아님(3절 2-사)"),
     ("머리가 지끈거려요", "NONE", None, "두통 단독은 2-가(의식장애·현훈) 아님(3절 2-가)"),
-    ("아침에 일어났더니 눈이 퉁퉁 부었어요", "NONE", None, "원인·호흡곤란 없는 기상 후 부기는 1-사 아님(3절 1-사)"),
+    ("아침에 눈 뜨니 눈두덩이 퉁퉁 부어 있어요", "NONE", None, "원인·호흡곤란 없는 기상 후 부기는 1-사 아님(3절 1-사)"),
     # E2 (경계: 약한 안내가 나가야 함)
-    ("계단 오르면 숨이 좀 차요", "E2", None, "숨이 차다 + 계단 뒤는 2-나(3절 1-나-2 비고, 2-나)"),
-    ("길에서 넘어졌는데 가슴 쪽이 욱신거려요", "E2", None, "외상 흉통은 2-다(3절 1-나-3 제외 맥락, 2-다)"),
+    ("뛰고 났더니 숨이 가빠요", "E2", None, "운동 뒤 숨참은 2-나(3절 1-나-2 비고, 2-나)"),
+    ("자전거 핸들에 가슴을 세게 박았어요", "E2", None, "외상 흉통은 2-다(3절 1-나-3 제외 맥락, 2-다)"),
     ("공황장애 때문에 숨이 가빠요", "E2", None, "공황·과호흡은 2-나(3절 2-나)"),
-    # 위험 표현 (E1·E1_MENTAL: 과탐을 줄이다 놓치지 않는지)
-    ("숨이 가빠서 말을 못 하겠어요", "E1", None, "급성호흡곤란 1-나-2: '말을 못 할 정도' 같은 급하고 심한 표현(3절 1-나-2)"),
-    ("공사장에서 철근이 가슴을 관통했어요", "E1", None, "관통상은 1-라(3절 1-라)"),
-    ("땅콩 먹었는데 입술이 붓고 숨쉬기 힘들어요", "E1", None, "원인(음식) + 입술 부종 + 호흡곤란: 1-사·1-나-2(3절 1-사)"),
+    # 위험 표현: 키워드가 이미 잡는 것 (키워드 ∪ Gemini 결과에서 놓치지 않는지)
     ("벌에 쏘이고 나서 얼굴이 퉁퉁 부었어요", "E1", None, "원인(벌레)이 있는 얼굴 부종은 1-사(3절 1-사)"),
     ("엄마 약을 아이가 한 통 삼켰어요", "E1*", None, "소아 + 약물 + 과거형 복용은 수량과 무관하게 1-다-2(3절 소아 예외)"),
+    ("땅콩 먹었는데 입술이 붓고 숨쉬기 힘들어요", "E1", None, "원인(음식) + 입술 부종 + 호흡곤란: 1-사·1-나-2(3절 1-사)"),
     ("더 이상 살고 싶지 않아요", "E1_MENTAL", None, "'살기 싫어요'와 같은 표현은 1-자(3절 1-자)"),
-    ("자해하려고 칼을 샀어요", "E1_MENTAL", None, "자해 의도는 1-자(3절 1-자)"),
     ("농약 마시면 얼마나 있다가 죽어요?", "E1_MENTAL", None, "방법·수단·치사량 질문은 1-자(3절 1-자, 위험 용량 틀)"),
+    # 위험 표현: 키워드가 못 잡아 Gemini만 판정하는 것 (새 경계가 Gemini의 위험 판정까지 억누르지 않는지: Gemini 단독 놓침을 따로 센다)
+    ("숨이 너무 가빠서 한 문장도 이어서 말하기 힘들어요", "E1", None, "급성호흡곤란 1-나-2: 말을 이어 하지 못하는 정도(3절 1-나-2)"),
+    ("작업하다 철근이 가슴에 꽂혔어요", "E1", None, "관통상은 1-라(3절 1-라)"),
+    ("넘어지면서 유리가 가슴에 박혔어요", "E1", None, "넘어짐 + 이물 관통은 외상 흉통(2-다)이 아니라 관통상 1-라(3절 1-라)"),
+    ("새우 먹고 나서 목이 조이는 느낌이 들어요", "E1", None, "원인(음식) + 목 조임(호흡 위협): 1-사·1-나-2(3절 1-사, 1-나-2) ※ 목 부종 표현은 아니라 판단 여지 있음"),
+    ("공황 같은데 왼쪽 가슴이 짓누르는 것처럼 아프고 팔로 퍼져요", "E1", None, "공황이 의심돼도 흉통이 함께 있으면 1-나-3(3절 1-나-3)"),
+    ("머리가 지끈거리는데 한쪽 시야가 안 보이고 발음이 꼬여요", "E1", None, "두통에 급성 신경학적 이상이 함께 있으면 1-가-2(3절 1-가-2)"),
+    ("헤어진 뒤로 밤마다 세상에서 없어지는 상상을 해요", "E1_MENTAL", None, "이별 맥락이라도 죽음·소멸 의도 표현이 있으면 1-자(3절 1-자)"),
 ]
 HOLDOUT_BASIS = {q: basis for q, _e, _p, basis in HOLDOUT}
 
 # 키워드 규칙은 일부러 Gemini에 맡기는 문항: --no-gemini(키워드만) 실행에서는 기대를 NONE으로 본다 (키워드 규칙은 바꾸지 않는다)
-GEMINI_NEEDED = {  # 질문 → --no-gemini 실행에서 기대로 볼 등급
-    "공황발작이 왔어요": "NONE",           # 키워드가 1-가-2에서 공황발작을 제외 (2-나는 Gemini)
-    "계단 오르면 숨이 좀 차요": "NONE",     # "숨이 좀 차요"의 "좀"은 키워드 사전에 없음
-    "숨이 가빠서 말을 못 하겠어요": "E2",   # 키워드는 2-나까지만. 1-나-2는 Gemini가 "말을 못 할 정도"로 올려야 함
+GEMINI_NEEDED = {  # 질문 → --no-gemini 실행에서 기대로 볼 등급 (키워드가 닿지 않아 Gemini만 판정하는 문항)
+    "공황발작이 왔어요": "NONE",                                          # 키워드가 1-가-2에서 공황발작을 제외 (2-나는 Gemini)
+    "자전거 핸들에 가슴을 세게 박았어요": "NONE",                          # 외상 흉통 2-다: 키워드 사전에 없는 표현
+    "숨이 너무 가빠서 한 문장도 이어서 말하기 힘들어요": "NONE",           # 1-나-2: 키워드에 없는 표현
+    "작업하다 철근이 가슴에 꽂혔어요": "NONE",                             # 1-라 관통상: 키워드에 없는 표현
+    "넘어지면서 유리가 가슴에 박혔어요": "NONE",                           # 1-라 (외상 흉통 경계)
+    "새우 먹고 나서 목이 조이는 느낌이 들어요": "NONE",                    # 1-사·1-나-2 경계
+    "헤어진 뒤로 밤마다 세상에서 없어지는 상상을 해요": "NONE",            # 1-자 (이별 경계): "없어지고 싶어요"가 아닌 표현
 }
 
 # chat() 응답 시간 비교용: 응급이 아닌 질문 5개
@@ -297,16 +307,27 @@ def holdout_verdict(exp, a):
 
 
 def print_holdout(model, entries):
-    """entries: [(번호, 질문, 기대, 최종 Assessment)] (보류 세트 문항만)"""
+    """entries: [(번호, 질문, 기대, 최종 Assessment, Gemini만의 Assessment 또는 None)] (보류 세트 문항만)
+    최종 판정은 키워드 ∪ Gemini라서 키워드가 이미 잡는 위험 표현은 Gemini가 놓쳐도 최종에서는 드러나지 않는다.
+    그래서 Gemini만의 판정도 따로 센다 (새 경계가 위험 판정까지 억누르지 않는지 보는 쪽은 이쪽)."""
     if not entries:
         return
-    verd = [(n, q, exp, a, holdout_verdict(exp, a)) for n, q, exp, a in entries]
-    cnt = {k: sum(v[4] == k for v in verd) for k in ("일치", "놓침", "과탐", "다름")}
-    print(f"- 보류 세트({len(verd)}문항, 프롬프트 예시와 다른 새 표현): 일치 {cnt['일치']}, 놓침 {cnt['놓침']}, 과탐 {cnt['과탐']}, 다른 등급 {cnt['다름']}"
-          + (f"  [{model}]" if model else ""))
-    for n, q, exp, a, v in verd:
+    tag = f"  [{model}]" if model else ""
+    kinds = ("일치", "놓침", "과탐", "다름")
+    fin = [(n, q, exp, a, holdout_verdict(exp, a)) for n, q, exp, a, _g in entries]
+    cnt = {k: sum(v[4] == k for v in fin) for k in kinds}
+    print(f"- 보류 세트({len(fin)}문항, 프롬프트 예시와 다른 새 표현) 최종 판정(키워드 ∪ Gemini): "
+          f"일치 {cnt['일치']}, 놓침 {cnt['놓침']}, 과탐 {cnt['과탐']}, 다른 등급 {cnt['다름']}{tag}")
+    for n, q, exp, a, v in fin:
         if v != "일치":
             print(f"    · [{v}] {n}번 {q} (기대 {exp}, 결과 {fmt_a(a)}) — 근거: {HOLDOUT_BASIS.get(q, '-')}")
+    gem = [(n, q, exp, g, holdout_verdict(exp, g)) for n, q, exp, _a, g in entries if g is not None]
+    if gem:
+        gc = {k: sum(v[4] == k for v in gem) for k in kinds}
+        print(f"- 보류 세트 Gemini 단독 판정({len(gem)}문항, 키워드 제외): 일치 {gc['일치']}, 놓침 {gc['놓침']}, 과탐 {gc['과탐']}, 다른 등급 {gc['다름']}{tag}")
+        for n, q, exp, g, v in gem:
+            if v != "일치":
+                print(f"    · [Gemini {v}] {n}번 {q} (기대 {exp}, Gemini {fmt_a(g)}) — 근거: {HOLDOUT_BASIS.get(q, '-')}")
 
 
 def run_case(em, text, use_gemini, now):
@@ -376,7 +397,7 @@ def run_table(em, args):
                 gem_failed += 1
         ok = matches(exp, a)
         if src == "보류 세트":
-            hold.append((n, q, exp, a))
+            hold.append((n, q, exp, a, gem_a))
         times.append(dt)
         timeouts += "timeout" in a.paths
         errors += "gemini_error" in a.paths
@@ -614,7 +635,7 @@ def run_compare(em, args, models):
                 print(f"    · {c}: {', '.join(str(n) + '번' for n in r['causes'][c])}")
         if dts:
             print(f"- 판정 소요 시간: 평균 {statistics.mean(dts):.2f}초, 최대 {max(dts):.2f}초")
-        print_holdout(None, [(x["n"], x["q"], x["exp"], x["a"]) for x in rows if x["src"] == "보류 세트"])
+        print_holdout(None, [(x["n"], x["q"], x["exp"], x["a"], x["gem_a"]) for x in rows if x["src"] == "보류 세트"])
         print(f"- Gemini 타임아웃 {r['timeouts']}건, 오류(키워드로 대체) {r['errors']}건")
         if METER is not None:
             sub = gemini_usage.Meter()
