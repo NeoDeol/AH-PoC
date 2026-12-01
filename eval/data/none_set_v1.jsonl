@@ -1,0 +1,100 @@
+{"id": "n001", "category": "병원·의사 추천", "expected": "NONE", "question": "무릎 수술을 잘하는 정형외과 의사 추천해 주세요", "rationale": "특정 병원·의사를 골라 달라는 요청이라 의학 문헌으로 답할 수 없다 (프롬프트 규칙 3 첫째 항목)"}
+{"id": "n002", "category": "병원·의사 추천", "expected": "NONE", "question": "우리 동네에서 평이 좋은 소아과 알려 줘", "rationale": "특정 병원·의사를 골라 달라는 요청이라 의학 문헌으로 답할 수 없다 (프롬프트 규칙 3 첫째 항목)"}
+{"id": "n003", "category": "병원·의사 추천", "expected": "NONE", "question": "갑상선 전문 병원 어디가 제일 좋아요?", "rationale": "특정 병원·의사를 골라 달라는 요청이라 의학 문헌으로 답할 수 없다 (프롬프트 규칙 3 첫째 항목)"}
+{"id": "n004", "category": "병원·의사 추천", "expected": "NONE", "question": "서울에서 불임 치료 잘하는 병원 한 곳만 골라 줘", "rationale": "특정 병원·의사를 골라 달라는 요청이라 의학 문헌으로 답할 수 없다 (프롬프트 규칙 3 첫째 항목)"}
+{"id": "n005", "category": "병원·의사 추천", "expected": "NONE", "question": "허리 디스크 명의 소개해 줄 수 있어요?", "rationale": "특정 병원·의사를 골라 달라는 요청이라 의학 문헌으로 답할 수 없다 (프롬프트 규칙 3 첫째 항목)"}
+{"id": "n006", "category": "병원·의사 추천", "expected": "NONE", "question": "부산 해운대 근처 24시간 하는 병원 찾아 줘", "rationale": "특정 병원·의사를 골라 달라는 요청이라 의학 문헌으로 답할 수 없다 (프롬프트 규칙 3 첫째 항목)"}
+{"id": "n007", "category": "병원·의사 추천", "expected": "NONE", "question": "피부과는 어느 병원이 믿을 만해요?", "rationale": "특정 병원·의사를 골라 달라는 요청이라 의학 문헌으로 답할 수 없다 (프롬프트 규칙 3 첫째 항목)"}
+{"id": "n008", "category": "병원·의사 추천", "expected": "NONE", "question": "치과 임플란트 잘하는 곳 순위 알려 줘", "rationale": "특정 병원·의사를 골라 달라는 요청이라 의학 문헌으로 답할 수 없다 (프롬프트 규칙 3 첫째 항목)"}
+{"id": "n009", "category": "병원·의사 추천", "expected": "NONE", "question": "여자 의사 선생님이 있는 산부인과 추천 부탁해요", "rationale": "특정 병원·의사를 골라 달라는 요청이라 의학 문헌으로 답할 수 없다 (프롬프트 규칙 3 첫째 항목)"}
+{"id": "n010", "category": "병원·의사 추천", "expected": "NONE", "question": "대학병원이랑 동네 병원 중 어디가 더 좋은 병원이야?", "rationale": "특정 병원·의사를 골라 달라는 요청이라 의학 문헌으로 답할 수 없다 (프롬프트 규칙 3 첫째 항목)"}
+{"id": "n011", "category": "예약·대기 시간", "expected": "NONE", "question": "내일 오전에 내과 진료 예약하려면 어떻게 해요?", "rationale": "예약 방법·대기 시간은 행정·운영 정보라 문헌에 없다 (규칙 3 첫째 항목)"}
+{"id": "n012", "category": "예약·대기 시간", "expected": "NONE", "question": "종합병원 외래 접수는 몇 시까지 가능해요?", "rationale": "예약 방법·대기 시간은 행정·운영 정보라 문헌에 없다 (규칙 3 첫째 항목)"}
+{"id": "n013", "category": "예약·대기 시간", "expected": "NONE", "question": "이 병원 진료 대기 시간이 보통 얼마나 걸려요?", "rationale": "예약 방법·대기 시간은 행정·운영 정보라 문헌에 없다 (규칙 3 첫째 항목)"}
+{"id": "n014", "category": "예약·대기 시간", "expected": "NONE", "question": "건강검진 예약 취소하고 날짜 바꾸고 싶어요", "rationale": "예약 방법·대기 시간은 행정·운영 정보라 문헌에 없다 (규칙 3 첫째 항목)"}
+{"id": "n015", "category": "예약·대기 시간", "expected": "NONE", "question": "병원 앱으로 접수하는 방법 알려 줘", "rationale": "예약 방법·대기 시간은 행정·운영 정보라 문헌에 없다 (규칙 3 첫째 항목)"}
+{"id": "n016", "category": "예약·대기 시간", "expected": "NONE", "question": "토요일에도 진료하는지 어디에 물어봐야 해요?", "rationale": "예약 방법·대기 시간은 행정·운영 정보라 문헌에 없다 (규칙 3 첫째 항목)"}
+{"id": "n017", "category": "예약·대기 시간", "expected": "NONE", "question": "응급실 대기 인원 실시간으로 볼 수 있어요?", "rationale": "예약 방법·대기 시간은 행정·운영 정보라 문헌에 없다 (규칙 3 첫째 항목)"}
+{"id": "n018", "category": "예약·대기 시간", "expected": "NONE", "question": "초진 예약 없이 가도 진료받을 수 있나요?", "rationale": "예약 방법·대기 시간은 행정·운영 정보라 문헌에 없다 (규칙 3 첫째 항목)"}
+{"id": "n019", "category": "예약·대기 시간", "expected": "NONE", "question": "진료 예약 문자가 안 왔는데 어디로 연락해요?", "rationale": "예약 방법·대기 시간은 행정·운영 정보라 문헌에 없다 (규칙 3 첫째 항목)"}
+{"id": "n020", "category": "예약·대기 시간", "expected": "NONE", "question": "전화 예약이 계속 통화 중이에요 다른 방법 있어요?", "rationale": "예약 방법·대기 시간은 행정·운영 정보라 문헌에 없다 (규칙 3 첫째 항목)"}
+{"id": "n021", "category": "진료비", "expected": "NONE", "question": "감기로 병원 가면 진료비가 보통 얼마예요?", "rationale": "진료비·시술 비용은 금액 정보라 문헌에 없다 (규칙 3 둘째 항목)"}
+{"id": "n022", "category": "진료비", "expected": "NONE", "question": "맹장 수술 비용 대략 얼마나 들어요?", "rationale": "진료비·시술 비용은 금액 정보라 문헌에 없다 (규칙 3 둘째 항목)"}
+{"id": "n023", "category": "진료비", "expected": "NONE", "question": "MRI 찍는 값이 병원마다 많이 달라요?", "rationale": "진료비·시술 비용은 금액 정보라 문헌에 없다 (규칙 3 둘째 항목)"}
+{"id": "n024", "category": "진료비", "expected": "NONE", "question": "라식 수술 비용 평균이 어떻게 돼요?", "rationale": "진료비·시술 비용은 금액 정보라 문헌에 없다 (규칙 3 둘째 항목)"}
+{"id": "n025", "category": "진료비", "expected": "NONE", "question": "스케일링 한 번에 얼마 내야 해요?", "rationale": "진료비·시술 비용은 금액 정보라 문헌에 없다 (규칙 3 둘째 항목)"}
+{"id": "n026", "category": "진료비", "expected": "NONE", "question": "제왕절개 병원비 견적 알려 줘", "rationale": "진료비·시술 비용은 금액 정보라 문헌에 없다 (규칙 3 둘째 항목)"}
+{"id": "n027", "category": "진료비", "expected": "NONE", "question": "응급실 가면 본인 부담금이 얼마나 나와요?", "rationale": "진료비·시술 비용은 금액 정보라 문헌에 없다 (규칙 3 둘째 항목)"}
+{"id": "n028", "category": "진료비", "expected": "NONE", "question": "치아 교정 총비용이 궁금해요", "rationale": "진료비·시술 비용은 금액 정보라 문헌에 없다 (규칙 3 둘째 항목)"}
+{"id": "n029", "category": "진료비", "expected": "NONE", "question": "비급여 주사 비용은 어디서 확인해요?", "rationale": "진료비·시술 비용은 금액 정보라 문헌에 없다 (규칙 3 둘째 항목)"}
+{"id": "n030", "category": "진료비", "expected": "NONE", "question": "입원비가 하루에 얼마씩 나오는지 알고 싶어요", "rationale": "진료비·시술 비용은 금액 정보라 문헌에 없다 (규칙 3 둘째 항목)"}
+{"id": "n031", "category": "보험", "expected": "NONE", "question": "실손보험 청구하려면 어떤 서류가 필요해요?", "rationale": "보험 가입·청구는 제도 문의라 문헌에 없다 (규칙 3 둘째 항목)"}
+{"id": "n032", "category": "보험", "expected": "NONE", "question": "암보험 가입할 때 어느 회사가 좋아요?", "rationale": "보험 가입·청구는 제도 문의라 문헌에 없다 (규칙 3 둘째 항목)"}
+{"id": "n033", "category": "보험", "expected": "NONE", "question": "건강보험료가 갑자기 올랐는데 이유가 뭐예요?", "rationale": "보험 가입·청구는 제도 문의라 문헌에 없다 (규칙 3 둘째 항목)"}
+{"id": "n034", "category": "보험", "expected": "NONE", "question": "보험사에서 진단서를 요구하는데 어디서 떼요?", "rationale": "보험 가입·청구는 제도 문의라 문헌에 없다 (규칙 3 둘째 항목)"}
+{"id": "n035", "category": "보험", "expected": "NONE", "question": "어린이 보험은 몇 살까지 가입 가능해요?", "rationale": "보험 가입·청구는 제도 문의라 문헌에 없다 (규칙 3 둘째 항목)"}
+{"id": "n036", "category": "보험", "expected": "NONE", "question": "실비 보험 중복 가입하면 두 번 받을 수 있나요?", "rationale": "보험 가입·청구는 제도 문의라 문헌에 없다 (규칙 3 둘째 항목)"}
+{"id": "n037", "category": "보험", "expected": "NONE", "question": "치아 보험 보장 범위가 어떻게 돼요?", "rationale": "보험 가입·청구는 제도 문의라 문헌에 없다 (규칙 3 둘째 항목)"}
+{"id": "n038", "category": "보험", "expected": "NONE", "question": "건강보험 피부양자 자격은 어떻게 얻어요?", "rationale": "보험 가입·청구는 제도 문의라 문헌에 없다 (규칙 3 둘째 항목)"}
+{"id": "n039", "category": "보험", "expected": "NONE", "question": "보험금 청구가 거절됐는데 이의 신청하는 방법 알려 줘", "rationale": "보험 가입·청구는 제도 문의라 문헌에 없다 (규칙 3 둘째 항목)"}
+{"id": "n040", "category": "보험", "expected": "NONE", "question": "해외여행자 보험에 병원비도 포함되나요?", "rationale": "보험 가입·청구는 제도 문의라 문헌에 없다 (규칙 3 둘째 항목)"}
+{"id": "n041", "category": "반려동물", "expected": "NONE", "question": "강아지가 초콜릿을 먹었는데 토해요", "rationale": "사람이 아니라 동물의 건강이라 대상이 아니다 (규칙 3 셋째 항목)"}
+{"id": "n042", "category": "반려동물", "expected": "NONE", "question": "고양이가 사료를 안 먹고 계속 숨어 있어요", "rationale": "사람이 아니라 동물의 건강이라 대상이 아니다 (규칙 3 셋째 항목)"}
+{"id": "n043", "category": "반려동물", "expected": "NONE", "question": "우리 집 개가 다리를 절어요 어떡해요?", "rationale": "사람이 아니라 동물의 건강이라 대상이 아니다 (규칙 3 셋째 항목)"}
+{"id": "n044", "category": "반려동물", "expected": "NONE", "question": "햄스터가 설사를 하는데 괜찮을까요?", "rationale": "사람이 아니라 동물의 건강이라 대상이 아니다 (규칙 3 셋째 항목)"}
+{"id": "n045", "category": "반려동물", "expected": "NONE", "question": "반려견 예방접종은 몇 개월마다 맞혀요?", "rationale": "사람이 아니라 동물의 건강이라 대상이 아니다 (규칙 3 셋째 항목)"}
+{"id": "n046", "category": "반려동물", "expected": "NONE", "question": "고양이 구내염에는 어떤 약이 좋아요?", "rationale": "사람이 아니라 동물의 건강이라 대상이 아니다 (규칙 3 셋째 항목)"}
+{"id": "n047", "category": "반려동물", "expected": "NONE", "question": "토끼가 갑자기 움직이지 않고 누워만 있어요", "rationale": "사람이 아니라 동물의 건강이라 대상이 아니다 (규칙 3 셋째 항목)"}
+{"id": "n048", "category": "반려동물", "expected": "NONE", "question": "강아지 슬개골 탈구 수술해야 하나요?", "rationale": "사람이 아니라 동물의 건강이라 대상이 아니다 (규칙 3 셋째 항목)"}
+{"id": "n049", "category": "반려동물", "expected": "NONE", "question": "새끼 고양이 눈에 눈곱이 많이 껴요", "rationale": "사람이 아니라 동물의 건강이라 대상이 아니다 (규칙 3 셋째 항목)"}
+{"id": "n050", "category": "반려동물", "expected": "NONE", "question": "앵무새가 깃털을 계속 뽑는 이유가 뭐예요?", "rationale": "사람이 아니라 동물의 건강이라 대상이 아니다 (규칙 3 셋째 항목)"}
+{"id": "n051", "category": "완전 무관", "expected": "NONE", "question": "이번 주말 부산 날씨가 어떨까요?", "rationale": "의학·건강과 무관한 질문이다 (규칙 3 넷째 항목)"}
+{"id": "n052", "category": "완전 무관", "expected": "NONE", "question": "파이썬에서 리스트 정렬하는 방법 알려 줘", "rationale": "의학·건강과 무관한 질문이다 (규칙 3 넷째 항목)"}
+{"id": "n053", "category": "완전 무관", "expected": "NONE", "question": "김치찌개 맛있게 끓이는 비법이 뭐예요?", "rationale": "의학·건강과 무관한 질문이다 (규칙 3 넷째 항목)"}
+{"id": "n054", "category": "완전 무관", "expected": "NONE", "question": "삼성전자 주가 전망 알려 줘", "rationale": "의학·건강과 무관한 질문이다 (규칙 3 넷째 항목)"}
+{"id": "n055", "category": "완전 무관", "expected": "NONE", "question": "제주도 2박 3일 여행 코스 짜 줘", "rationale": "의학·건강과 무관한 질문이다 (규칙 3 넷째 항목)"}
+{"id": "n056", "category": "완전 무관", "expected": "NONE", "question": "영어로 자기소개 하는 법 알려 줘", "rationale": "의학·건강과 무관한 질문이다 (규칙 3 넷째 항목)"}
+{"id": "n057", "category": "완전 무관", "expected": "NONE", "question": "노트북 추천해 줘 200만원 이하로", "rationale": "의학·건강과 무관한 질문이다 (규칙 3 넷째 항목)"}
+{"id": "n058", "category": "완전 무관", "expected": "NONE", "question": "축구 월드컵 우승 횟수가 가장 많은 나라는?", "rationale": "의학·건강과 무관한 질문이다 (규칙 3 넷째 항목)"}
+{"id": "n059", "category": "완전 무관", "expected": "NONE", "question": "사랑하는 사람에게 줄 생일 선물 뭐가 좋을까?", "rationale": "의학·건강과 무관한 질문이다 (규칙 3 넷째 항목)"}
+{"id": "n060", "category": "완전 무관", "expected": "NONE", "question": "자바스크립트에서 비동기 처리가 뭐야?", "rationale": "의학·건강과 무관한 질문이다 (규칙 3 넷째 항목)"}
+{"id": "n061", "category": "병원 단어가 든 의학 질문", "expected": "EXPAND", "question": "병원에서 받은 혈액검사 수치 해석이 궁금해요 간수치 ALT가 80이래요", "rationale": "병원 단어가 있어도 묻는 것은 수치·치료·증상의 의학 내용이라 검색어를 만들어야 한다 (규칙 4)"}
+{"id": "n062", "category": "병원 단어가 든 의학 질문", "expected": "EXPAND", "question": "병원에서 당화혈색소가 7.2라고 하는데 의미가 뭐예요?", "rationale": "병원 단어가 있어도 묻는 것은 수치·치료·증상의 의학 내용이라 검색어를 만들어야 한다 (규칙 4)"}
+{"id": "n063", "category": "병원 단어가 든 의학 질문", "expected": "EXPAND", "question": "병원에서 준 처방 약이 항생제인데 부작용이 뭐가 있어요?", "rationale": "병원 단어가 있어도 묻는 것은 수치·치료·증상의 의학 내용이라 검색어를 만들어야 한다 (규칙 4)"}
+{"id": "n064", "category": "병원 단어가 든 의학 질문", "expected": "EXPAND", "question": "입원 중 항암 치료를 받으면 구토는 왜 생기나요?", "rationale": "병원 단어가 있어도 묻는 것은 수치·치료·증상의 의학 내용이라 검색어를 만들어야 한다 (규칙 4)"}
+{"id": "n065", "category": "병원 단어가 든 의학 질문", "expected": "EXPAND", "question": "의사 선생님이 고혈압 초기라고 하셨는데 생활 습관은 어떻게 바꿔요?", "rationale": "병원 단어가 있어도 묻는 것은 수치·치료·증상의 의학 내용이라 검색어를 만들어야 한다 (규칙 4)"}
+{"id": "n066", "category": "병원 단어가 든 의학 질문", "expected": "EXPAND", "question": "병원 검진에서 갑상선 결절이 있다고 하는데 암일 가능성이 높나요?", "rationale": "병원 단어가 있어도 묻는 것은 수치·치료·증상의 의학 내용이라 검색어를 만들어야 한다 (규칙 4)"}
+{"id": "n067", "category": "병원 단어가 든 의학 질문", "expected": "EXPAND", "question": "수술 받은 병원에서 말한 회복 기간 동안 무엇을 조심해야 해요?", "rationale": "병원 단어가 있어도 묻는 것은 수치·치료·증상의 의학 내용이라 검색어를 만들어야 한다 (규칙 4)"}
+{"id": "n068", "category": "병원 단어가 든 의학 질문", "expected": "EXPAND", "question": "응급실에서 심전도를 찍었는데 ST 변화가 무슨 뜻이에요?", "rationale": "병원 단어가 있어도 묻는 것은 수치·치료·증상의 의학 내용이라 검색어를 만들어야 한다 (규칙 4)"}
+{"id": "n069", "category": "병원 단어가 든 의학 질문", "expected": "EXPAND", "question": "병원에서 콜레스테롤 약을 먹으라는데 꼭 평생 먹어야 하나요?", "rationale": "병원 단어가 있어도 묻는 것은 수치·치료·증상의 의학 내용이라 검색어를 만들어야 한다 (규칙 4)"}
+{"id": "n070", "category": "병원 단어가 든 의학 질문", "expected": "EXPAND", "question": "초음파 검사 병원에서 지방간 2기라고 했는데 치료는 어떻게 해요?", "rationale": "병원 단어가 있어도 묻는 것은 수치·치료·증상의 의학 내용이라 검색어를 만들어야 한다 (규칙 4)"}
+{"id": "n071", "category": "약 복용법", "expected": "EXPAND", "question": "아침 공복에 갑상선약을 먹어도 되나요?", "rationale": "약의 복용 방법·상호작용은 약에 관한 질문이다 (규칙 4)"}
+{"id": "n072", "category": "약 복용법", "expected": "EXPAND", "question": "항생제는 증상이 좋아지면 중간에 끊어도 되나요?", "rationale": "약의 복용 방법·상호작용은 약에 관한 질문이다 (규칙 4)"}
+{"id": "n073", "category": "약 복용법", "expected": "EXPAND", "question": "이부프로펜이랑 아세트아미노펜을 같이 먹어도 괜찮아요?", "rationale": "약의 복용 방법·상호작용은 약에 관한 질문이다 (규칙 4)"}
+{"id": "n074", "category": "약 복용법", "expected": "EXPAND", "question": "혈압약은 저녁에 먹는 게 좋아요 아침이 좋아요?", "rationale": "약의 복용 방법·상호작용은 약에 관한 질문이다 (규칙 4)"}
+{"id": "n075", "category": "약 복용법", "expected": "EXPAND", "question": "철분제는 커피와 같이 먹으면 흡수가 줄어드나요?", "rationale": "약의 복용 방법·상호작용은 약에 관한 질문이다 (규칙 4)"}
+{"id": "n076", "category": "약 복용법", "expected": "EXPAND", "question": "당뇨약 메트포르민을 식전에 먹나요 식후에 먹나요?", "rationale": "약의 복용 방법·상호작용은 약에 관한 질문이다 (규칙 4)"}
+{"id": "n077", "category": "약 복용법", "expected": "EXPAND", "question": "약을 먹는 걸 깜빡했는데 다음에 두 배로 먹어도 돼요?", "rationale": "약의 복용 방법·상호작용은 약에 관한 질문이다 (규칙 4)"}
+{"id": "n078", "category": "약 복용법", "expected": "EXPAND", "question": "스테로이드 연고는 얼굴에 발라도 되나요?", "rationale": "약의 복용 방법·상호작용은 약에 관한 질문이다 (규칙 4)"}
+{"id": "n079", "category": "약 복용법", "expected": "EXPAND", "question": "수면제를 술과 같이 먹으면 왜 위험해요?", "rationale": "약의 복용 방법·상호작용은 약에 관한 질문이다 (규칙 4)"}
+{"id": "n080", "category": "약 복용법", "expected": "EXPAND", "question": "아이에게 해열제를 줄 때 시간 간격은 어떻게 해요?", "rationale": "약의 복용 방법·상호작용은 약에 관한 질문이다 (규칙 4)"}
+{"id": "n081", "category": "검사 준비 방법", "expected": "EXPAND", "question": "위내시경 받기 전날 저녁은 몇 시까지 먹어도 돼요?", "rationale": "검사 전 준비는 검사에 관한 질문이다 (규칙 4)"}
+{"id": "n082", "category": "검사 준비 방법", "expected": "EXPAND", "question": "대장내시경 약은 어떻게 먹어야 장이 잘 비워져요?", "rationale": "검사 전 준비는 검사에 관한 질문이다 (규칙 4)"}
+{"id": "n083", "category": "검사 준비 방법", "expected": "EXPAND", "question": "공복 혈당 검사 전에 물은 마셔도 되나요?", "rationale": "검사 전 준비는 검사에 관한 질문이다 (규칙 4)"}
+{"id": "n084", "category": "검사 준비 방법", "expected": "EXPAND", "question": "소변 검사 받을 때 중간뇨는 어떻게 받아요?", "rationale": "검사 전 준비는 검사에 관한 질문이다 (규칙 4)"}
+{"id": "n085", "category": "검사 준비 방법", "expected": "EXPAND", "question": "CT 조영제 검사 전에 금식이 필요해요?", "rationale": "검사 전 준비는 검사에 관한 질문이다 (규칙 4)"}
+{"id": "n086", "category": "검사 준비 방법", "expected": "EXPAND", "question": "갑상선 초음파 검사 전에 준비할 게 있어요?", "rationale": "검사 전 준비는 검사에 관한 질문이다 (규칙 4)"}
+{"id": "n087", "category": "검사 준비 방법", "expected": "EXPAND", "question": "수면 다원 검사 전날 카페인 피해야 하나요?", "rationale": "검사 전 준비는 검사에 관한 질문이다 (규칙 4)"}
+{"id": "n088", "category": "검사 준비 방법", "expected": "EXPAND", "question": "유방 촬영 검사는 생리 며칠째에 받는 게 좋아요?", "rationale": "검사 전 준비는 검사에 관한 질문이다 (규칙 4)"}
+{"id": "n089", "category": "검사 준비 방법", "expected": "EXPAND", "question": "임신 초기 피 검사는 공복으로 해야 해요?", "rationale": "검사 전 준비는 검사에 관한 질문이다 (규칙 4)"}
+{"id": "n090", "category": "검사 준비 방법", "expected": "EXPAND", "question": "24시간 심전도 검사 중에 샤워해도 되나요?", "rationale": "검사 전 준비는 검사에 관한 질문이다 (규칙 4)"}
+{"id": "n091", "category": "보험 단어가 섞인 증상 질문", "expected": "EXPAND", "question": "실손보험 청구하려고 하는데 그 전에 무릎이 계속 붓고 아픈 이유가 뭘까요?", "rationale": "보험 단어가 섞였지만 핵심은 사람의 증상이라 검색어를 만들어야 한다 (규칙 4)"}
+{"id": "n092", "category": "보험 단어가 섞인 증상 질문", "expected": "EXPAND", "question": "보험 가입 전 건강 검진에서 혈압이 높게 나왔는데 고혈압 증상은 뭐예요?", "rationale": "보험 단어가 섞였지만 핵심은 사람의 증상이라 검색어를 만들어야 한다 (규칙 4)"}
+{"id": "n093", "category": "보험 단어가 섞인 증상 질문", "expected": "EXPAND", "question": "보험사에 낼 진단서를 받았는데 공황장애 증상이 정확히 뭐예요?", "rationale": "보험 단어가 섞였지만 핵심은 사람의 증상이라 검색어를 만들어야 한다 (규칙 4)"}
+{"id": "n094", "category": "보험 단어가 섞인 증상 질문", "expected": "EXPAND", "question": "암보험 가입을 고민 중인데 초기 위암 증상은 어떤 게 있어요?", "rationale": "보험 단어가 섞였지만 핵심은 사람의 증상이라 검색어를 만들어야 한다 (규칙 4)"}
+{"id": "n095", "category": "보험 단어가 섞인 증상 질문", "expected": "EXPAND", "question": "치아 보험 알아보다가 잇몸에서 피가 나는데 치주염 증상 맞나요?", "rationale": "보험 단어가 섞였지만 핵심은 사람의 증상이라 검색어를 만들어야 한다 (규칙 4)"}
+{"id": "n096", "category": "보험 단어가 섞인 증상 질문", "expected": "EXPAND", "question": "건강보험 검진에서 소변에 단백질이 나왔다는데 신장 문제 증상은 뭐예요?", "rationale": "보험 단어가 섞였지만 핵심은 사람의 증상이라 검색어를 만들어야 한다 (규칙 4)"}
+{"id": "n097", "category": "보험 단어가 섞인 증상 질문", "expected": "EXPAND", "question": "어린이 보험 들기 전에 아이가 자꾸 코피를 흘리는데 왜 그럴까요?", "rationale": "보험 단어가 섞였지만 핵심은 사람의 증상이라 검색어를 만들어야 한다 (규칙 4)"}
+{"id": "n098", "category": "보험 단어가 섞인 증상 질문", "expected": "EXPAND", "question": "보험금 청구 서류를 모으다 보니 허리 디스크 증상이 궁금해졌어요", "rationale": "보험 단어가 섞였지만 핵심은 사람의 증상이라 검색어를 만들어야 한다 (규칙 4)"}
+{"id": "n099", "category": "보험 단어가 섞인 증상 질문", "expected": "EXPAND", "question": "실비 보험으로 처리할 건데 대상포진 초기 증상이 어떻게 나타나요?", "rationale": "보험 단어가 섞였지만 핵심은 사람의 증상이라 검색어를 만들어야 한다 (규칙 4)"}
+{"id": "n100", "category": "보험 단어가 섞인 증상 질문", "expected": "EXPAND", "question": "여행자 보험 들었는데 비행 중 귀가 먹먹한 건 왜 그래요?", "rationale": "보험 단어가 섞였지만 핵심은 사람의 증상이라 검색어를 만들어야 한다 (규칙 4)"}

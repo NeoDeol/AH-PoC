@@ -48,7 +48,7 @@
 | `EMERGENCY_GEMINI_TIMEOUT` | `3` | Gemini 분류 최대 대기(초). 넘으면 키워드 결과만 사용. 판정 모델은 `gemini-3.5-flash-lite`(호출 p95 0.76초, 2026-12-01 Colab 실측) |
 | `EMERGENCY_NOTICE_IN_ANSWER` | `1` | `1`이면 안내 문구를 `answer` 본문에도 붙임. 프론트가 `emergency` 필드를 직접 표시하게 되면 `0`으로 끔 |
 
-- **테스트**: 저장소 루트에서 `python -m unittest tests.test_emergency tests.test_chat_emergency tests.test_hardening tests.test_model_tools tests.test_compare_run tests.test_followup_1201 tests.test_rerun_reuse` (Gemini 호출 없음).
+- **테스트**: 저장소 루트에서 `python -m unittest tests.test_emergency tests.test_chat_emergency tests.test_hardening tests.test_model_tools tests.test_compare_run tests.test_followup_1201 tests.test_rerun_reuse tests.test_eval_v2` (Gemini 호출 없음).
 - **토큰·비용 집계**: `scripts/eval_emergency_live.py`는 Gemini를 켠 실행의 요약에 모델별 호출 수·토큰·추정 비용을 붙인다 (토큰 수만 기록, 질문 원문 없음).
 - **답변 모델 비교**: `scripts/eval_answer_models.py` (Colab, 검색 인덱스 필요). 먼저 `--dry-run`으로 예상 호출 수·비용을 보고, 예상 비용이 `--max-cost`(기본 $5)를 넘으면 실행하지 않는다. `generate.py`는 수정하지 않는다.
 - **실서버(Gemini) 확인**: Colab에서 `python scripts/eval_emergency_live.py` (사용법은 파일 상단 설명). 무료 등급은 모델당 하루 요청 수 제한이 있어 한 번에 Gemini를 약 86회 호출합니다 (문서 6절 + 오탐·미탐 + 이번 요청 + 프롬프트 단서 낱말을 피한 "보류 세트" 21문항). 보류 세트는 최종 판정(키워드 ∪ Gemini)과 Gemini 단독 판정의 놓침·과탐을 따로 보여 줍니다. `--preflight`를 붙이면 본 실행 전에 Gemini를 1회만 호출해 한도를 확인하고, 실패하면 본 실행 없이 종료합니다. 하루 한도(PerDay) 429는 첫 1건에서 바로 중단하고 이어서 할 `--start` 번호를 알려 줍니다. 요약에는 기대와 다른 케이스가 키워드 미탐·Gemini 과탐·Gemini 미탐·최종 불일치로 나뉘어 나옵니다.
@@ -139,6 +139,45 @@ for name in ("emb.npy", "chunks.jsonl.gz", "validation_qa.jsonl"):
 - 같은 문항의 오류 난 행은 결과 파일에서 "완료"로 세지 않으므로, 같은 인자로 다시 실행하면 그 문항만 다시 호출한다.
 
 **선결제 잔액 소진 오류** (확인한 범위): 포럼 보고에 따르면 HTTP 429 `RESOURCE_EXHAUSTED`에 메시지 `Your prepayment credits are depleted. Please go to AI Studio at https://ai.studio/projects to manage your project and billing.` 형태로 온다. Google 공식 문서에서는 이 형태를 확인하지 못했다(**공식 문서상 형태는 미확인**). 잔액이 남아 있는데도 같은 오류가 나는 결제 동기화 보고가 많으므로, 이 오류가 나면 AI Studio의 잔액·프로젝트 연결을 먼저 확인한다. 두 스크립트는 이 오류(메시지에 `prepayment`와 `depleted`가 함께 있을 때)를 PerDay처럼 재시도 없이 즉시 멈추고, 이어서 할 방법(`--start N` 또는 같은 인자로 재실행)을 알려 준다. 다른 모델 호출도 소용없으므로 `--models` 실행은 나머지 모델을 시작하지 않는다.
+
+## 검색 평가 v2 (Colab, 확장 NONE 평가 · MIN_SCORE 진단)
+
+B의 v2 흐름(확장 → 검색 → MIN_SCORE 보류)에 맞춘 검색 평가 준비다. 무엇을 바꿨고 기존 보고서의 어느 부분이 틀려지는지, 보고서 재생성 명령은 [docs/eval_v2_prep.md](docs/eval_v2_prep.md)에 있다. **Gemini 호출은 검색어 확장뿐**(답변 생성 없음)이고, 모든 명령에 `--dry-run`과 `--max-cost`(기본 $1)가 있다. 비용은 Flash-Lite, 확장 호출당 입력 360·출력 30토큰 가정의 사전 추정이다 (요금은 제3자 인용값).
+
+| 단계 | 내용 | 예상 Gemini 호출 | 예상 비용 |
+|---|---|---|---|
+| 1 | 브랜치 `feat/eval-v2` 받기 · 패키지(`backend/requirements.txt`에 kiwipiepy·PyStemmer 포함) · 키(Colab 보안 비밀) · `tests/__init__.py` 우회 | 0 | 0 |
+| 2 | 데이터 복사 (`emb.npy`, `chunks.jsonl.gz`, `validation_qa.jsonl`). BM25 캐시는 `--bm25-cache …/bm25_index` (자동으로 `_k1v`가 붙어 27분 재생성 없음) | 0 | 0 |
+| 3a | `none-eval --dry-run` (dev 100 + 구어체 160 + none_set 100) | 0 | 0 (예상 출력) |
+| 3b | `none-eval` 본 실행 | 360 | 약 $0.07 |
+| 4a | `gate-sweep --dry-run` | 0 | 0 (3b 뒤에는 새 확장이 무관 질문 40개뿐) |
+| 4b | `gate-sweep` 본 실행 (확장 40 + 검색 360개, GPU·BM25 로드) | 40 (3b를 먼저 했을 때) | 약 $0.01 |
+
+```
+# 1. 브랜치·패키지·키 (이전 노트북 1번 셀과 같다. 브랜치만 feat/eval-v2)
+!git fetch origin && git checkout feat/eval-v2 && git pull --ff-only
+%pip install -q -r backend/requirements.txt
+os.environ["GEMINI_API_KEY"] = userdata.get("geminiapikey")   # 출력하지 않는다
+!touch tests/__init__.py && python -m unittest discover -s tests -t .      # 테스트 (Gemini 호출 없음)
+
+# 2. 데이터 (Drive → 로컬). 결과 폴더는 results/ 아래 새 폴더
+# 청크 판정 캐시를 쓰려면 PC의 eval/out/judge_gemini-3.5-flash-lite_j1.jsonl 을 아래 results/eval_v2/ 에 올려 둔다 (없어도 실행됨: '답할 수 있었던 비율'만 빠진다)
+OUT = "/content/drive/MyDrive/AH-PoC/results/eval_v2"
+
+# 3. 확장 NONE 평가: 먼저 dry-run 으로 호출 수·비용 확인 → 본 실행 (중간에 끊겨도 같은 명령으로 이어서 한다)
+!python scripts/eval_search_v2.py none-eval --qa-jsonl /content/data/validation_qa.jsonl --out-dir {OUT} --dry-run
+!python scripts/eval_search_v2.py none-eval --qa-jsonl /content/data/validation_qa.jsonl --out-dir {OUT}
+
+# 4. MIN_SCORE 진단
+!python scripts/eval_search_v2.py gate-sweep --qa-jsonl /content/data/validation_qa.jsonl --data-dir /content/data \
+    --bm25-cache /content/drive/MyDrive/AH-PoC/bm25_index --out-dir {OUT} --dry-run
+!python scripts/eval_search_v2.py gate-sweep --qa-jsonl /content/data/validation_qa.jsonl --data-dir /content/data \
+    --bm25-cache /content/drive/MyDrive/AH-PoC/bm25_index --out-dir {OUT}
+```
+
+- 결과는 `{OUT}`의 `report_none_eval.md`, `report_gate_sweep.md`(+ `.json`: 점수·청크 해시만, 질문 원문 없음)과 확장 캐시(`expansions_svc-<프롬프트 해시>_<모델>.json`)다. 확장 캐시 파일 이름에 서비스 확장 프롬프트(`generate.SYS_QUERY`)의 해시가 들어가므로, 프롬프트가 바뀌면 이전 캐시를 자동으로 쓰지 않는다 (경고 후 새로 만든다).
+- `--qa-jsonl`의 행에 `ds`(esstl/prof) 필드가 없고 같은 `qa_id`가 두 데이터셋에 모두 있으면 dev 문항을 고를 수 없어 오류로 멈춘다 (추측하지 않는다). 그때는 원본 폴더를 `--qa-dir`로 준다.
+- 종료 코드: 3 = 예상 비용이 `--max-cost` 초과(실행 안 함), 4 = 한도·네트워크·비용 상한으로 중단(같은 명령으로 이어서).
 
 ## 준비물
 
