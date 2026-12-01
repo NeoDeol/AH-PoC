@@ -8,3 +8,4 @@ bm25_index/
 .venv/
 eval/out/
 eval_*.log
+!notebooks/model_eval_*.ipynb
