@@ -208,6 +208,56 @@ def load_done(out_path):
     return done
 
 
+EXPANSIONS_FILE = "expansions.jsonl"
+
+
+def load_expansions(path):
+    """저장된 검색어 확장 {qa_id: [검색어...]} (빈 목록 = NONE 보류). 오류 행을 재시도할 때 같은 검색 조건을 쓰려고 남긴다.
+    질문 원문은 저장하지 않고 qa_id만 키로 쓴다. 같은 qa_id가 여러 번이면 처음 것을 쓴다."""
+    out = {}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                r = json.loads(line)
+                out.setdefault(r["qa_id"], list(r["queries"]))
+    return out
+
+
+def save_expansion(path, qa_id, queries):
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"qa_id": qa_id, "queries": list(queries)}, ensure_ascii=False) + "\n")
+
+
+def reuse_note(out_path, done, wanted, models, stored, qa_ids):
+    """실행 시작 때 한 줄로: 이전 기록을 몇 건 재사용하고 몇 건을 새로 호출하는지 (모델별), 오류 행 재시도 건수, 저장된 검색어 확장 재사용 건수."""
+    reused = {m: sum(1 for (_q, mm) in done if mm == m and (_q, mm) in wanted) for m in models}
+    total = len(wanted)
+    n_reused = sum(reused.values())
+    errs = set()
+    if os.path.exists(out_path):
+        with open(out_path, encoding="utf-8") as f:
+            for line in f:
+                r = json.loads(line)
+                k = (r["qa_id"], r["model"])
+                if r.get("error"):
+                    errs.add(k)
+                else:
+                    errs.discard(k)
+    retry = len(errs & wanted)
+    n_exp = sum(1 for i in qa_ids if i in stored)
+    if not n_reused and not retry and not n_exp:
+        return "이전 기록 없음: 모두 새로 호출합니다."
+    per = ", ".join(f"{m} {c}" for m, c in reused.items())
+    msg = f"이전 기록 {n_reused}건 재사용 ({per}), 새로 호출할 답변 {total - n_reused}건 / 전체 {total}건"
+    if retry:
+        msg += f", 그중 이전 오류 행 재시도 {retry}건"
+    if n_exp:
+        msg += f", 저장된 검색어 확장 {n_exp}건 재사용"
+    if n_reused == total:
+        msg += " → 새 Gemini 답변 호출 없음 (토큰·비용 집계는 이번 실행분만이라 비게 된다)"
+    return msg
+
+
 def list_models():
     """genai 클라이언트의 모델 목록에서 이름에 "pro"가 들어간 것만 출력한다 (Pro 호출이 실패할 때 이름 확인용). → 종료 코드"""
     try:  # 로컬 .env 는 선택이다. Colab에서는 환경변수 GEMINI_API_KEY만으로 동작한다
@@ -310,22 +360,28 @@ def main():
         pace=pace, budget_usd=args.max_cost,
     )
 
-    expanded = {}
+    os.makedirs(args.out_dir, exist_ok=True)
+    out_path = os.path.join(args.out_dir, "answer_models.jsonl")
+    exp_path = os.path.join(args.out_dir, EXPANSIONS_FILE)
+    qid_of = {d["question"]: d["qa_id"] for d in sample}
+    stored = load_expansions(exp_path)
+    expanded = {q: stored[i] for q, i in qid_of.items() if i in stored}  # 이전 실행에서 저장한 검색어 확장
     orig_expand = generate.expand_query
 
-    def cached_expand(question):  # 문항마다 한 번만 확장 → 모든 모델이 같은 검색어를 쓴다
+    def cached_expand(question):  # 문항마다 한 번만 확장 → 모든 모델(오류 행 재시도 포함)이 같은 검색어를 쓴다
         if question not in expanded:
             expanded[question] = orig_expand(question)
+            if question in qid_of:
+                save_expansion(exp_path, qid_of[question], expanded[question])
         return expanded[question]
 
     generate.expand_query = cached_expand
 
-    os.makedirs(args.out_dir, exist_ok=True)
-    out_path = os.path.join(args.out_dir, "answer_models.jsonl")
     rows = []
     done = load_done(out_path)
     wanted = {(d["qa_id"], m) for d in sample for m in models}
     rows.extend(r for k, r in done.items() if k in wanted)
+    print(reuse_note(out_path, done, wanted, models, stored, qid_of.values()))
 
     stop = None
     for i, d in enumerate(sample, 1):
