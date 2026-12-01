@@ -131,5 +131,69 @@ class Rerun(unittest.TestCase):
         self.assertIn("검색어 확장 1건", note)
 
 
+class RecordingQuestions(unittest.TestCase):
+    """녹화 질문 반복 판정 (--questions, --repeat)"""
+
+    @classmethod
+    def setUpClass(cls):
+        from backend import emergency as em
+        from scripts import eval_emergency_live as live
+
+        cls.em, cls.live = em, live
+
+    def run_q(self, items, id_seq, repeat=3):
+        seq = iter(id_seq)
+        args = types.SimpleNamespace(repeat=repeat, no_gemini=False, sleep=0)
+        buf = io.StringIO()
+        with mock.patch.object(self.em, "gemini_classify", lambda t: next(seq)), redirect_stdout(buf):
+            code = self.live.run_questions(self.em, args, items)
+        return code, buf.getvalue()
+
+    def test_parse_lines(self):
+        items = self.live.parse_question_lines("# 메모\n\n숨이 차요 | E2\n두통이 있어요 | 해당 없음\n죽고 싶어요 | E1-정신\n약 | 먹었어요 | E1*\n")
+        self.assertEqual(items, [("숨이 차요", "E2"), ("두통이 있어요", "NONE"), ("죽고 싶어요", "E1_MENTAL"), ("약 | 먹었어요", "E1*")])
+
+    def test_parse_errors_report_line_number_only(self):
+        for bad in ("형식 없음\n", "질문 | 모르는등급\n", "\n# x\n | E1\n", "# 주석만\n"):
+            with self.assertRaises(ValueError) as cm:
+                self.live.parse_question_lines(bad)
+            self.assertNotIn("모르는등급", str(cm.exception))
+            self.assertNotIn("형식 없음", str(cm.exception))
+
+    def test_stable_all_in_range(self):
+        code, out = self.run_q([("두통이 있어요", "NONE")], [[], [], []])
+        self.assertEqual(code, 0)
+        self.assertIn("1회 최종 | 2회 최종 | 3회 최종", out)
+        self.assertIn("| 안정 |", out)
+
+    def test_variation_inside_allowed_range_is_flagged_but_passes(self):
+        code, out = self.run_q([("숨을 쉴 수가 없어요", "E1")], [["1-나-2"], ["1-나-2", "2-나"], ["1-나-2"]])
+        self.assertEqual(code, 0)
+        self.assertIn("허용 범위 안에서 변동", out)
+        self.assertIn("회차마다 최종 등급이 달라졌지만 매번 허용 범위 안인 질문 1개", out)
+
+    def test_one_out_of_range_run_fails(self):
+        code, out = self.run_q([("두통이 있어요", "NONE")], [[], ["2-나"], []])
+        self.assertEqual(code, 1)
+        self.assertIn("✗ 기대 밖 1/3회", out)
+        self.assertIn("기대 밖이 한 번이라도 있는 질문 1개 (1번)", out)
+
+    def test_cli_rules(self):
+        import subprocess
+
+        script = str(ROOT / "scripts" / "eval_emergency_live.py")
+        r = subprocess.run([sys.executable, "-X", "utf8", script, "--repeat", "3", "--no-gemini"],
+                           capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--repeat", r.stderr)
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "q.txt"
+            f.write_text("두통이 있어요 | NONE\n죽고 싶어요 | E1-정신\n", encoding="utf-8")
+            r = subprocess.run([sys.executable, "-X", "utf8", script, "--questions", str(f), "--repeat", "3", "--no-gemini"],
+                               capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("2문항 × 3회", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

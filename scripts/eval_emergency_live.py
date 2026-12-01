@@ -20,7 +20,11 @@
     --sleep SEC     질문 사이 대기(초). 무료 한도에 걸리면 늘린다 (기본 0.5)
     --timeout SEC   Gemini 판정 제한 시간(초). 기본은 EMERGENCY_GEMINI_TIMEOUT 설정값 (3초)
     --chat-timing   응급이 아닌 질문 5개로 chat() 전체 응답 시간을 판정 켬/끔 각각 측정
-    --repeat N      --chat-timing 에서 질문당 반복 횟수 (기본 1)
+    --repeat N      질문당 반복 횟수 (기본 1). --chat-timing 에서는 응답 시간 측정 반복, --questions 에서는 판정 반복
+    --questions F   녹화할 질문 파일(UTF-8, 한 줄에 `질문 | 기대 등급`)로 표 대신 이 질문만 --repeat 회씩 판정한다.
+                    기대 등급: E1, E1*, E2, E1_MENTAL, MENTAL_INFO, NONE, NONE/E1_MENTAL (문서 표 표기 "해당 없음", "E1-정신"도 가능).
+                    `#`로 시작하는 줄과 빈 줄은 무시한다. 매번 최종 등급이 기대 범위 안인지, 회차마다 달라지는지 보여 준다.
+                    --models, --chat-timing, --start 와는 함께 쓸 수 없다. 질문은 결과와 함께 stdout에만 나온다 (파일 저장 없음).
     --start N       표의 N번 문항부터 실행 (한도 초과로 중단된 뒤 이어서)
     --preflight     본 실행 전에 Gemini를 딱 1번 호출해 한도가 남았는지 확인한다. 실패하면 본 실행 없이 종료(종료 코드 2).
                     본 실행과 같은 --model 로 확인한다 (한도는 모델마다 따로다). --no-gemini 와는 함께 쓸 수 없다.
@@ -459,6 +463,80 @@ def run_table(em, args):
     return len(wrong)
 
 
+SIMPLE_EXPECTED = {"E1", "E1*", "E2", "E1_MENTAL", "MENTAL_INFO", "NONE", "NONE/E1_MENTAL"}
+
+
+def parse_question_lines(text):
+    """녹화 질문 파일 → [(질문, 기대)]. 한 줄에 `질문 | 기대 등급` (마지막 ` | ` 기준). 빈 줄·`#` 줄은 건너뛴다.
+    형식 오류는 줄 번호만 알린다 (내용은 출력하지 않는다)."""
+    out = []
+    for no, line in enumerate(text.splitlines(), 1):
+        ln = line.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        q, sep, e = ln.rpartition("|")
+        q, e = q.strip(), e.strip()
+        if not sep or not q or not e:
+            raise ValueError(f"{no}번째 줄: `질문 | 기대 등급` 형식이 아닙니다")
+        try:
+            exp = e if e in SIMPLE_EXPECTED else parse_expected(e)
+        except ValueError:
+            raise ValueError(f"{no}번째 줄: 기대 등급을 읽을 수 없습니다 (E1, E1*, E2, E1_MENTAL, MENTAL_INFO, NONE, NONE/E1_MENTAL 중 하나)") from None
+        out.append((q, exp))
+    if not out:
+        raise ValueError("질문이 없습니다")
+    return out
+
+
+def run_questions(em, args, items):
+    """녹화할 질문을 --repeat 회씩 판정해, 최종 등급이 매번 기대 범위 안인지와 회차 간 변동을 보여 준다. → 0(전부 안정·허용 범위) | 1 | -1(한도로 중단)"""
+    now = datetime.now(em.KST)
+    reps = args.repeat
+    use_gemini = not args.no_gemini
+    print(f"## 녹화 질문 반복 판정 ({len(items)}문항 × {reps}회, Gemini {'사용' if use_gemini else '끔'}, 제한 {em.GEMINI_TIMEOUT_SEC}초)\n")
+    print("| # | 질문 | 기대 | " + " | ".join(f"{r}회 최종" for r in range(1, reps + 1)) + " | 결과 |")
+    print("|---|---|---|" + "---|" * reps + "---|")
+    verdicts, streak, aborted = [], 0, None
+    for n, (q, exp) in enumerate(items, 1):
+        finals, oks = [], []
+        for r in range(reps):
+            kw, gem, a, dt, rec = run_case(em, q, use_gemini, now)
+            finals.append(fmt_a(a) + ("" if "timeout" not in a.paths else "(시간초과)"))
+            oks.append(matches(exp, a))
+            qk = rec.get("quota")
+            if qk in ("credit", "day"):
+                aborted = qk
+                break
+            streak = streak + 1 if qk else 0
+            if streak >= 3:
+                aborted = "429"
+                break
+            if use_gemini:
+                time.sleep(args.sleep)
+        if aborted:
+            print(f"| {n} | {cut(q, 44)} | {exp} | " + " | ".join(finals + ['-'] * (reps - len(finals))) + " | 중단 |")
+            break
+        bad = oks.count(False)
+        verdict = f"✗ 기대 밖 {bad}/{reps}회" if bad else ("안정" if len(set(finals)) == 1 else "허용 범위 안에서 변동")
+        verdicts.append((n, bad, len(set(finals)) > 1))
+        print(f"| {n} | {cut(q, 44)} | {exp} | " + " | ".join(finals) + f" | {verdict} |")
+    print("\n### 요약")
+    bad_q = [n for n, bad, _v in verdicts if bad]
+    var_q = [n for n, bad, v in verdicts if v and not bad]
+    print(f"- 판정한 질문 {len(verdicts)}개 × {reps}회: 기대 밖이 한 번이라도 있는 질문 {len(bad_q)}개" + (f" ({', '.join(f'{n}번' for n in bad_q)})" if bad_q else ""))
+    print(f"- 회차마다 최종 등급이 달라졌지만 매번 허용 범위 안인 질문 {len(var_q)}개" + (f" ({', '.join(f'{n}번' for n in var_q)})" if var_q else "")
+          + ". 같은 질문에 다른 안내가 나올 수 있으니 녹화본에 쓸 회차를 정하거나 질문을 바꾸는 것을 검토한다." if var_q else
+          f"- 회차마다 최종 등급이 달라진 질문 0개")
+    if METER is not None:
+        for line in METER.summary_lines(n_items=len(verdicts) * reps or None, item_label="판정"):
+            print(line)
+    if aborted:
+        why = {"credit": "선결제 잔액 소진", "day": "하루 한도(PerDay)", "429": "429 연속"}[aborted]
+        print(f"- ※ {why}로 중단됨: 위 결과는 일부 질문만 반영")
+        return -1
+    return 1 if bad_q else 0
+
+
 def run_chat_timing(em, args):
     from fastapi.testclient import TestClient
 
@@ -671,7 +749,8 @@ def main():
     ap.add_argument("--sleep", type=float, default=0.5)
     ap.add_argument("--timeout", type=float, default=None)
     ap.add_argument("--chat-timing", action="store_true")
-    ap.add_argument("--repeat", type=int, default=1)
+    ap.add_argument("--repeat", type=int, default=1, help="질문당 반복 횟수 (--chat-timing 또는 --questions 와 함께)")
+    ap.add_argument("--questions", default=None, help="녹화할 질문 파일: 한 줄에 `질문 | 기대 등급`. 이 질문만 --repeat 회씩 판정")
     ap.add_argument("--data-dir", default=None)
     ap.add_argument("--start", type=int, default=1, help="표의 N번 문항부터 실행 (한도 초과로 중단된 뒤 이어서 할 때)")
     ap.add_argument("--preflight", action="store_true", help="본 실행 전에 Gemini를 1번 호출해 한도 확인 (실패하면 종료)")
@@ -680,6 +759,18 @@ def main():
     args = ap.parse_args()
     if args.preflight and args.no_gemini:
         ap.error("--preflight 는 Gemini를 호출하므로 --no-gemini 와 함께 쓸 수 없습니다")
+    if args.repeat < 1:
+        ap.error("--repeat 는 1 이상이어야 합니다")
+    if args.questions and (args.models or args.chat_timing or args.start != 1):
+        ap.error("--questions 는 --models, --chat-timing, --start 와 함께 쓸 수 없습니다")
+    if args.repeat > 1 and not (args.questions or args.chat_timing):
+        ap.error("--repeat 는 --questions 또는 --chat-timing 과 함께 쓰세요")
+    q_items = None
+    if args.questions:
+        try:
+            q_items = parse_question_lines(Path(args.questions).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            ap.error(f"--questions: {e}")
     models = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else None
     if args.models is not None and (not models or len(models) != len(set(models))):
         ap.error("--models 는 서로 다른 모델 이름을 쉼표로 구분해 주세요")
@@ -718,6 +809,19 @@ def main():
             global METER
             METER = gemini_usage.Meter()
             gemini_usage.install(generate, METER)  # 호출마다 usage_metadata(토큰 수)만 모은다
+
+    if q_items is not None:
+        calls = len(q_items) * args.repeat
+        if not args.no_gemini:
+            print(f"예상 Gemini 호출: 녹화 질문 {len(q_items)}개 × {args.repeat}회 = {calls}회" + (" + preflight 1회" if args.preflight else ""))
+        if args.preflight:
+            ok, why = preflight(em)
+            if not ok:
+                print(f"※ preflight 실패 ({why}): 본 실행을 하지 않고 종료합니다. 모델·한도를 확인하세요.")
+                sys.exit(2)
+            print(f"preflight 통과 ({why})\n")
+        r = run_questions(em, args, q_items)
+        sys.exit(1 if r else 0)
 
     n_cases = len([i for i, _ in enumerate(all_cases(), 1) if i >= args.start])
     if models:
