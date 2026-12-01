@@ -25,6 +25,12 @@
     --preflight     본 실행 전에 Gemini를 딱 1번 호출해 한도가 남았는지 확인한다. 실패하면 본 실행 없이 종료(종료 코드 2).
                     본 실행과 같은 --model 로 확인한다 (한도는 모델마다 따로다). --no-gemini 와는 함께 쓸 수 없다.
     --model NAME    Gemini 모델 (모델마다 하루 한도가 따로다)
+    --models A,B    모델 여러 개를 한 번 실행에서 순서대로 돌려 한 표로 합친다 (문항 / 기대 / 모델별 Gemini·최종·소요 시간),
+                    모델 간 판정이 다른 문항, 모델별 원인 4종·소요·오류·토큰·비용, EMERGENCY_GEMINI_TIMEOUT 제안을 출력한다.
+                    --preflight 와 함께 쓰면 모델마다 1회씩 확인한다. --no-gemini, --chat-timing, --model 과는 함께 쓸 수 없다.
+                    예) --models gemini-3.5-flash-lite,gemini-3.8-flash --preflight --timeout 15
+                    (--timeout 을 넉넉히 줘야 느린 모델도 판정이 키워드로 대체되지 않아 모델 품질을 비교할 수 있다)
+    키는 환경변수 GEMINI_API_KEY 만으로 동작한다 (.env 와 python-dotenv 는 선택). 키 값은 어디에도 출력하지 않는다.
     --data-dir DIR  search.load() 에 넘길 폴더 (emb.npy, chunks.jsonl.gz 가 있는 곳)
 
 판정을 끄는 설정값은 만들지 않았다. --chat-timing 은 이 스크립트 안에서만 emergency.assess 를 "해당 없음"을 돌려주는
@@ -38,6 +44,7 @@ PerMinute(분당 한도)나 구분 없는 429는 기존처럼 3건 연속일 때
 
 import argparse
 import contextlib
+import math
 import os
 import re
 import statistics
@@ -50,6 +57,10 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from scripts import gemini_usage  # noqa: E402  호출별 토큰 수 집계 (질문 원문은 기록하지 않는다)
+
+METER = None  # main()이 Gemini를 켠 실행에서만 만든다
 
 DOC = ROOT / "docs" / "emergency_criteria_v1.md"
 
@@ -198,19 +209,12 @@ def fmt_a(a):
 
 
 def quota_kind(exc):
-    """429 한도 초과의 종류: "day"(PerDay: 하루 한도) | "minute"(PerMinute) | "other"(구분 없음) | None(한도 초과 아님).
-    예외 메시지는 판정에만 쓰고 출력하지 않는다."""
-    msg = str(exc)
-    if "RESOURCE_EXHAUSTED" not in msg and "429" not in msg[:12]:
-        return None
-    if "PerDay" in msg:
-        return "day"
-    if "PerMinute" in msg:
-        return "minute"
-    return "other"
+    """429 한도 초과의 종류: "credit"(선결제 잔액 소진) | "day"(PerDay) | "minute"(PerMinute) | "other"(구분 없음) | None.
+    gemini_usage.quota_kind 와 같다. 예외 메시지는 판정에만 쓰고 출력하지 않는다."""
+    return gemini_usage.quota_kind(exc)
 
 
-QUOTA_LABEL = {"day": "한도초과(일일)", "minute": "한도초과(분당)", "other": "한도초과(429)"}
+QUOTA_LABEL = {"credit": "선결제 잔액 소진(429)", "day": "한도초과(일일)", "minute": "한도초과(분당)", "other": "한도초과(429)"}
 CAUSES = ("키워드 미탐", "Gemini 과탐", "Gemini 미탐", "최종 불일치")
 
 
@@ -319,6 +323,13 @@ def run_table(em, args):
             f"{','.join(a.paths) or '-'} | {dt:.2f} | {'' if ok else '✗'} |"
         )
         qk = rec.get("quota")
+        if qk == "credit":  # 선결제 잔액 소진: 더 시도해도 소용없다 → 첫 1건에서 바로 중단
+            aborted, stopped_at = True, n
+            print(
+                f"\n※ Gemini 선결제 잔액 소진 오류(429 prepayment credits are depleted)가 {n}번에서 확인되어 바로 중단합니다. "
+                f"AI Studio에서 잔액·결제 상태를 확인한 뒤 --start {n} 로 이어서 실행하세요 (잔액이 남았는데도 나오면 결제 동기화 문제일 수 있음)."
+            )
+            break
         if qk == "day":  # 하루 한도: 더 시도해도 소용없다 → 첫 1건에서 바로 중단
             aborted, stopped_at = True, n
             print(
@@ -350,6 +361,9 @@ def run_table(em, args):
     if times:
         print(f"- 판정 소요 시간: 평균 {statistics.mean(times):.2f}초, 최대 {max(times):.2f}초")
     print(f"- Gemini 타임아웃: {timeouts}건, Gemini 오류(키워드로 대체): {errors}건")
+    if METER is not None:
+        for line in METER.summary_lines(n_items=len(times) or None):
+            print(line)
     if aborted:
         print(f"- ※ 한도 초과로 중단됨: 위 결과는 일부 문항만 반영 (이어서 실행: --start {stopped_at})")
         return -1
@@ -413,6 +427,154 @@ def preflight(em):
     return True, f"{time.perf_counter() - t0:.2f}초"
 
 
+def short_model(m):
+    return m[len("gemini-"):] if m.startswith("gemini-") else m
+
+
+def percentile(vals, p):
+    """최근접 순위 백분위 (vals가 비어 있으면 None)"""
+    if not vals:
+        return None
+    v = sorted(vals)
+    return v[min(len(v) - 1, max(0, math.ceil(p / 100 * len(v)) - 1))]
+
+
+def eval_model(em, args, cases, model, now):
+    """한 모델로 표 전체를 돌려 결과를 모은다 (출력하지 않는다). 중단 조건은 run_table과 같다:
+    선결제 잔액 소진·PerDay는 첫 1건에서, 분당·구분 없는 429는 3건 연속일 때."""
+    import generate
+
+    generate.MODEL = model  # gemini_usage.install 의 계량 호출이 이 값을 쓴다
+    res = {"model": model, "rows": [], "causes": {c: [] for c in CAUSES}, "gem_failed": 0,
+           "timeouts": 0, "errors": 0, "call_dts": [], "aborted": None, "stopped_at": None}
+    streak = 0
+    for n, (src, q, exp, prev) in enumerate(cases, 1):
+        if n < args.start:
+            continue
+        after = bool(prev) and prev.startswith(MENTAL_PREFIX)
+        text = f"{prev} {q}" if prev and not after else q
+        kw, gem, a, dt, rec = run_case(em, text, True, now)
+        if after:
+            kw, _ = em.after_mental(kw, q)
+            a, _ = em.after_mental(a, q)
+        gem_a = None
+        if "ids" in rec and "err" not in rec and "timeout" not in a.paths:
+            gem_a = gemini_only(em, rec["ids"], text, now, q if after else None)
+            res["call_dts"].append(rec["dt"])  # 시간 초과한 호출은 응답 시간을 알 수 없어 빠진다
+        else:
+            res["gem_failed"] += 1
+        res["timeouts"] += "timeout" in a.paths
+        res["errors"] += "gemini_error" in a.paths
+        for tag in categorize(exp, kw, gem_a, a):
+            res["causes"][tag].append(n)
+        res["rows"].append({"n": n, "src": src, "q": q, "exp": exp, "prev": prev, "after": after, "kw": kw,
+                            "gem": gem, "gem_a": gem_a, "a": a, "dt": dt, "ok": matches(exp, a)})
+        qk = rec.get("quota")
+        if qk in ("credit", "day"):
+            res["aborted"], res["stopped_at"] = qk, n
+            break
+        streak = streak + 1 if qk else 0
+        if streak >= 3:
+            res["aborted"], res["stopped_at"] = "429", n - streak + 1
+            break
+        time.sleep(args.sleep)
+    return res
+
+
+def run_compare(em, args, models):
+    """모델 여러 개를 순서대로 돌려 결과를 한 표로 합친다. → 종료 코드용 값 (0: 모두 기대와 일치, 1: 불일치·중단)"""
+    now = datetime.now(em.KST)
+    cases = all_cases()
+    print(f"## 응급 판정 모델 비교 ({len(cases)}문항, 모델 {', '.join(models)}, 제한 {em.GEMINI_TIMEOUT_SEC}초)\n")
+    results = []
+    for m in models:
+        print(f"[진행] {m} 실행 중...", file=sys.stderr, flush=True)
+        r = eval_model(em, args, cases, m, now)
+        results.append(r)
+        if r["aborted"] == "credit":  # 잔액은 프로젝트 전체 문제라 다른 모델도 소용없다
+            break
+    by_n = [{row["n"]: row for row in r["rows"]} for r in results]
+    ns = sorted(set().union(*[set(b) for b in by_n]))
+    names = [short_model(r["model"]) for r in results]
+
+    print("### 비교 표 (Gemini = Gemini만의 판정, 최종 = 키워드∪Gemini, 초 = 판정 소요)\n")
+    head = "| # | 질문 | 기대 | 키워드 |" + "".join(f" {nm} Gemini | {nm} 최종 | {nm} 초 |" for nm in names)
+    print(head)
+    print("|---|---|---|---|" + "---|---|---|" * len(names))
+    for n in ns:
+        base = next(b[n] for b in by_n if n in b)
+        shown = cut(f"({base['prev'][len(MENTAL_PREFIX):]}) → {base['q']}" if base["after"] else
+                    f"({base['prev']}) → {base['q']}" if base["prev"] else base["q"], 40)
+        cells = ""
+        for b in by_n:
+            row = b.get(n)
+            if row is None:
+                cells += " - | - | - |"
+                continue
+            g = fmt_a(row["gem_a"]) if row["gem_a"] is not None else cut(row["gem"], 18)
+            cells += f" {g} | {fmt_a(row['a'])}{'' if row['ok'] else ' ✗'} | {row['dt']:.2f} |"
+        print(f"| {n} | {shown} | {base['exp']} | {fmt_a(base['kw'])} |{cells}")
+
+    print("\n### 모델 간 판정이 다른 문항 (Gemini만의 판정 또는 최종 판정이 다른 것)")
+    diffs = 0
+    for n in ns:
+        rows = [b[n] for b in by_n if n in b]
+        if len(rows) < len(results):
+            continue
+        gems = {fmt_a(r["gem_a"]) if r["gem_a"] is not None else r["gem"] for r in rows}
+        finals = {fmt_a(r["a"]) for r in rows}
+        if len(gems) > 1 or len(finals) > 1:
+            diffs += 1
+            print(f"- {n}번 {cut(rows[0]['q'], 40)} (기대 {rows[0]['exp']}): " + " / ".join(
+                f"{nm} Gemini {fmt_a(r['gem_a']) if r['gem_a'] is not None else r['gem']}→최종 {fmt_a(r['a'])}"
+                for nm, r in zip(names, rows)))
+    if not diffs:
+        print("- 없음")
+
+    print("\n### 요약")
+    wrong_any = False
+    for r in results:
+        rows = r["rows"]
+        wrong = [x for x in rows if not x["ok"]]
+        wrong_any = wrong_any or bool(wrong) or bool(r["aborted"])
+        dts = [x["dt"] for x in rows]
+        print(f"\n**{r['model']}** (문항 {len(rows)}개)")
+        print(f"- 기대와 다른 케이스: {len(wrong)}건" + "".join(f"\n    · {x['n']}번 {x['q']} (기대 {x['exp']}, 결과 {fmt_a(x['a'])})" for x in wrong))
+        print(f"- 원인별 (Gemini 판정이 없는 {r['gem_failed']}문항은 제외): " + ", ".join(f"{c} {len(r['causes'][c])}건" for c in CAUSES))
+        for c in CAUSES:
+            if r["causes"][c]:
+                print(f"    · {c}: {', '.join(str(n) + '번' for n in r['causes'][c])}")
+        if dts:
+            print(f"- 판정 소요 시간: 평균 {statistics.mean(dts):.2f}초, 최대 {max(dts):.2f}초")
+        print(f"- Gemini 타임아웃 {r['timeouts']}건, 오류(키워드로 대체) {r['errors']}건")
+        if METER is not None:
+            sub = gemini_usage.Meter()
+            sub.rows = [x for x in METER.rows if x["model"] == r["model"]]
+            for line in sub.summary_lines(n_items=len(rows) or None):
+                print(line)
+        if r["aborted"]:
+            why = {"credit": "선결제 잔액 소진", "day": "하루 한도(PerDay)", "429": "429 연속"}[r["aborted"]]
+            print(f"- ※ {why}로 {r['stopped_at']}번에서 중단됨 (이어서 실행: --start {r['stopped_at']})")
+    if METER is not None and len(results) > 1:
+        print(f"\n- 전체 추정 비용 합계 ${METER.total_cost():.4f}")
+
+    print("\n### EMERGENCY_GEMINI_TIMEOUT 제안")
+    print(f"- 이번 실행의 제한 시간은 {em.GEMINI_TIMEOUT_SEC}초 (서버 기본값 4초). 판정은 답변 앞에서 직렬로 기다리므로 이 값만큼 응답이 늘 수 있고,")
+    print("  넘으면 키워드 결과만 쓴다 (Gemini가 잡아 주는 키워드 미탐 문항을 놓친다). 그래서 모델마다 호출 응답 시간 분포를 본다.")
+    for r in results:
+        d = r["call_dts"]
+        if not d:
+            print(f"- {r['model']}: 응답 시간 기록 없음")
+            continue
+        p95 = percentile(d, 95)
+        over = sum(x > 4 for x in d)
+        sug = min(10, max(3, math.ceil(p95 * 1.5)))
+        print(f"- {r['model']}: 호출 {len(d)}건, 평균 {statistics.mean(d):.2f}초, p95 {p95:.2f}초, 최대 {max(d):.2f}초, "
+              f"4초 초과 {over}건 → 제안 EMERGENCY_GEMINI_TIMEOUT = {sug} (p95의 1.5배, 3~10초로 제한)")
+    print("- 시간 초과로 끝난 호출은 응답 시간을 알 수 없어 위 통계에서 빠진다. 타임아웃이 있었다면 --timeout 을 늘려 다시 재야 정확하다.")
+    return 1 if wrong_any else 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="응급 판정 실서버(Gemini) 확인")
     ap.add_argument("--no-gemini", action="store_true")
@@ -424,13 +586,22 @@ def main():
     ap.add_argument("--start", type=int, default=1, help="표의 N번 문항부터 실행 (한도 초과로 중단된 뒤 이어서 할 때)")
     ap.add_argument("--preflight", action="store_true", help="본 실행 전에 Gemini를 1번 호출해 한도 확인 (실패하면 종료)")
     ap.add_argument("--model", default=None, help="Gemini 모델 이름 (모델마다 하루 한도가 따로다. 운영 모델과 다르면 결과가 다를 수 있음)")
+    ap.add_argument("--models", default=None, help="쉼표로 구분한 모델 이름들. 한 번 실행에서 순서대로 돌려 한 표로 합친다 (예: gemini-3.5-flash-lite,gemini-3.8-flash)")
     args = ap.parse_args()
     if args.preflight and args.no_gemini:
         ap.error("--preflight 는 Gemini를 호출하므로 --no-gemini 와 함께 쓸 수 없습니다")
+    models = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else None
+    if args.models is not None and (not models or len(models) != len(set(models))):
+        ap.error("--models 는 서로 다른 모델 이름을 쉼표로 구분해 주세요")
+    if models and (args.no_gemini or args.chat_timing or args.model):
+        ap.error("--models 는 --no-gemini, --chat-timing, --model 과 함께 쓸 수 없습니다")
 
-    from dotenv import load_dotenv
+    try:  # 로컬 .env 는 선택이다. Colab에서는 환경변수 GEMINI_API_KEY만으로 동작한다
+        from dotenv import load_dotenv
 
-    load_dotenv(ROOT / ".env")  # 이미 설정된 환경변수는 덮어쓰지 않는다 (backend/app.py의 init()과 같은 방식)
+        load_dotenv(ROOT / ".env")  # 이미 설정된 환경변수는 덮어쓰지 않는다 (backend/app.py의 init()과 같은 방식)
+    except ImportError:
+        pass
     key = os.environ.get("GEMINI_API_KEY")
     if (not args.no_gemini or args.chat_timing) and not key:
         sys.exit("GEMINI_API_KEY가 없습니다. 환경변수 또는 저장소 루트의 .env로 설정하세요 (--no-gemini 는 키 없이 실행됩니다).")
@@ -451,9 +622,32 @@ def main():
 
             search.load(args.data_dir)
             search_fn = search.search
-        generate.setup(api_key=key, search_fn=search_fn, **({"model": args.model} if args.model else {}))
+        first = models[0] if models else args.model
+        generate.setup(api_key=key, search_fn=search_fn, **({"model": first} if first else {}))
+        if not args.no_gemini:
+            global METER
+            METER = gemini_usage.Meter()
+            gemini_usage.install(generate, METER)  # 호출마다 usage_metadata(토큰 수)만 모은다
 
     n_cases = len([i for i, _ in enumerate(all_cases(), 1) if i >= args.start])
+    if models:
+        import generate
+
+        k = len(models)
+        tin = len(em._gemini_prompt()) / 1.5 + 30  # 한국어 약 1.5자/토큰 가정
+        est = sum(gemini_usage.cost_usd(m, tin, 40 + (0 if "lite" in m else 300)) or 0 for m in models) * (n_cases + (1 if args.preflight else 0))
+        print(f"예상 Gemini 호출: 판정 표 {n_cases}회 × 모델 {k}개 = {n_cases * k}회" + (f" + preflight {k}회" if args.preflight else ""))
+        print(f"예상 비용 약 ${est:.2f} (가정: 입력 약 {tin:.0f}토큰, 출력 40토큰 + Flash-Lite 외 thinking 300토큰. 요금은 제3자 인용값)")
+        if args.preflight:
+            for m in models:
+                generate.MODEL = m
+                ok, why = preflight(em)
+                if not ok:
+                    print(f"※ preflight 실패 ({m}: {why}): 본 실행을 하지 않고 종료합니다. 모델·한도·잔액을 확인하세요.")
+                    sys.exit(2)
+                print(f"preflight 통과 ({m}, {why})")
+            print()
+        sys.exit(run_compare(em, args, models))
     if not args.no_gemini:
         print(f"예상 Gemini 호출: 판정 표 {n_cases}회" + (" + preflight 1회" if args.preflight else ""))
     if args.preflight:
