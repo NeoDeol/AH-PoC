@@ -27,6 +27,32 @@ const HOSPITALS_URL = `${API_BASE_URL}/api/hospitals`;
 const MOCK_NOTICE =
   '\n\n_(답변·참고 근거·추천 진료과는 Gemini가 생성한 예시 데이터이며 실제 검색 결과가 아닙니다.)_';
 
+// 대화 구분용 ID. 보내지 않으면 서버가 IP로 사용자를 구분해서
+// 같은 와이파이 사용자끼리 대화 기록·위기 판정(E1-정신 30분 표시)이 섞인다.
+// sessionStorage에 두어 같은 탭에서는 새로고침해도 유지되고, 새 탭을 열면 새 세션이 된다.
+const SESSION_KEY = 'ahpoc_session_id';
+
+const newSessionId = () => {
+  // randomUUID는 localhost·HTTPS에서만 있으므로 없으면 직접 만든다
+  if (window.crypto?.randomUUID) return window.crypto.randomUUID();
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+};
+
+const getSessionId = () => {
+  try {
+    let id = window.sessionStorage.getItem(SESSION_KEY);
+    if (!id) {
+      id = newSessionId();
+      window.sessionStorage.setItem(SESSION_KEY, id);
+    }
+    return id;
+  } catch {
+    // 저장소를 못 쓰는 환경(사생활 보호 모드 등)에서는 페이지를 연 동안만 유지한다
+    if (!getSessionId.fallback) getSessionId.fallback = newSessionId();
+    return getSessionId.fallback;
+  }
+};
+
 // 위치를 못 받은 이유별 안내 문구
 const LOCATION_ERRORS = {
   insecure: '위치 정보는 localhost 또는 HTTPS 주소에서만 사용할 수 있습니다.',
@@ -125,7 +151,7 @@ function App() {
       const response = await fetch(CHAT_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: trimmed }),
+        body: JSON.stringify({ message: trimmed, session_id: getSessionId() }),
       });
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`);
