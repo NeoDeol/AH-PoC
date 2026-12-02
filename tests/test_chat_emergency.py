@@ -36,6 +36,9 @@ class ChatBase(unittest.TestCase):
             mock.patch.object(app_mod.search, "_index", object()),
             mock.patch.object(em, "gemini_classify", lambda t: []),  # Gemini 분류: 항상 해당 없음
             mock.patch.object(app_mod, "attach_evidence", lambda s: s),
+            # 이 파일의 검사는 안내 문구가 answer 본문에도 붙는 모드(=1)를 기준으로 쓰였다. 서버 기본값은 0(끔)이므로 여기서 켠다.
+            # (기본값 0에서 본문에 안내가 붙지 않는 것은 tests/test_abstain_routing.py NoticeDefaultOff가 확인)
+            mock.patch.object(app_mod, "EMERGENCY_NOTICE_IN_ANSWER", True),
         ]
         self.route = mock.Mock(return_value={"intent": "off_topic", "query": "", "reply": generate.MSG_OFF_TOPIC})
         self.answer = mock.Mock(
