@@ -119,3 +119,41 @@ class ExpansionPromptRules(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoticeDefaultOff(ChatBase):
+    """EMERGENCY_NOTICE_IN_ANSWER 기본값 0: 안내는 emergency 필드에만 있고 answer 본문에는 붙지 않는다 (프론트가 그림 → 중복 방지)."""
+
+    @classmethod
+    def setUpClass(cls):
+        # 환경변수 없이 서버 모듈을 새로 import했을 때의 기본값 (이 프로세스의 모듈 상태는 건드리지 않도록 별도 프로세스)
+        import os
+        import subprocess
+
+        env = {k: v for k, v in os.environ.items() if k != "EMERGENCY_NOTICE_IN_ANSWER"}
+        root = Path(__file__).resolve().parent.parent
+        out = subprocess.run(
+            [sys.executable, "-c", "from backend import app; print(app.EMERGENCY_NOTICE_IN_ANSWER)"],
+            cwd=root, env=env, capture_output=True, text=True, check=True,
+        )
+        cls.default = out.stdout.strip().splitlines()[-1] == "True"
+
+    def setUp(self):
+        super().setUp()
+        from backend import app as app_mod
+
+        p = mock.patch.object(app_mod, "EMERGENCY_NOTICE_IN_ANSWER", self.default)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_default_is_off(self):
+        self.assertFalse(self.default)
+
+    def test_e1_notice_only_in_emergency_field(self):
+        self.route.return_value = dict(ROUTE_OK)
+        self.answer.return_value = {"answer": "답 [1].", "insufficient": False, "sources": [], "reason": None}
+        d = self.post("숨을 못 쉬겠어요")
+        self.assertEqual(d["emergency"]["level"], "E1")
+        self.assertEqual(d["answer"], "답 [1].")
+        for n in d["emergency"]["notices"]:
+            self.assertNotIn(n["text"], d["answer"])
