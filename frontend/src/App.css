@@ -132,6 +132,15 @@ body {
   border-top: 1px solid #e0e0e0;
 }
 
+.medical-disclaimer {
+  margin: 0;
+  padding: 0 15px 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #777;
+  text-align: center;
+}
+
 #message-input {
   flex: 1;
   padding: 12px 20px;
