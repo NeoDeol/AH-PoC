@@ -1,4 +1,4 @@
-const SNIPPET_CHARS = 200; // 참고 근거 본문 미리보기 글자 수
+const SNIPPET_CHARS = 80; // 참고 근거 본문 미리보기 글자 수
 
 // 답변에 실제로 인용된 자료([1], [3] 등)만 고른다
 function citedSources(insufficient, sources) {
