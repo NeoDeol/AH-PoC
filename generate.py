@@ -47,9 +47,10 @@ import time
 MODEL = "gemini-3.5-flash-lite"
 K = 5
 MIN_SCORE = 0.50  # 하드 보류: 확장 검색어까지 합친 상위 k개의 최고 코사인이 이보다 낮으면 답변 보류
-# (2026-11-30 잠정값. 예전 0.60은 점수 분포 한가운데라 표현만 바꿔도 보류 판정이 약 48% 뒤집혔다.
-#  아주 낮은 경우만 여기서 거르고, 나머지는 답변 프롬프트(SYS_RAG 규칙 3)에서 Gemini가 판단한다.
-#  A의 보류 진단(gate-diag) 결과를 보고 확정할 것)
+# (2026-12-02 확정. v2 흐름(확장 → 검색)에서 의학 질문(dev 100, 구어체 160)의 최고 코사인은 모두 0.55 이상이라
+#  0.50 ±0.05에 걸친 의학 질문이 없어 표현을 바꿔도 판정이 뒤집히지 않는다. 0.60이면 답할 수 있는 질문이 dev 5% 보류.
+#  아주 낮은 경우만 여기서 거르고, 무관 질문은 확장 NONE과 답변 프롬프트(SYS_RAG 규칙 3)의 근거 부족 판단이 맡는다.
+#  근거: A eval-v2 report_gate_sweep.md)
 TIMEOUT_MS = int(
     os.environ.get("GEMINI_TIMEOUT_MS", "30000")
 )  # Gemini 호출 1회 제한 시간 (계획서 30초)
@@ -101,12 +102,19 @@ en: 같은 내용의 영어 검색어
 규칙:
 1. 구어체는 의학 용어로 바꿉니다. (예: "열이 나요" → "발열", "머리가 아프고 어지러워요" → "두통 어지럼증")
 2. 질문에 없는 병명을 추측해서 넣지 않습니다.
-3. 아래처럼 의학 문헌으로 답할 수 없는 질문이면 검색어를 만들지 말고 정확히 NONE 한 단어만 출력합니다.
+3. 질문의 핵심이 아래와 같아 의학 문헌으로 답할 수 없을 때만, 검색어를 만들지 말고 정확히 NONE 한 단어만 출력합니다.
    - 병원·의사 추천, 예약, 대기 시간
-   - 진료비, 수술·시술 비용, 보험 가입·청구
+   - 진료비, 수술·시술 비용
+   - 보험 가입·청구·보장 범위
    - 반려동물(개, 고양이 등)의 건강
    - 의학·건강과 무관한 질문
-4. 사람의 증상·질병·약·검사·치료에 관한 질문이면 짧거나 구어체여도 반드시 검색어를 만듭니다."""
+4. 보험·비용·병원 이야기가 섞여 있어도 사람의 증상·질병·치료를 묻는 부분이 있으면 NONE이 아닙니다.
+   그 부분만으로 검색어를 만들고, 보험·비용·병원 이름 같은 단어는 검색어에 넣지 않습니다.
+   (예: "보험 처리가 될지 모르겠는데 무릎이 붓고 아파요" → ko: 무릎 부종 통증 / en: knee swelling pain)
+5. 아래는 의학 문헌으로 답할 수 있는 질문이므로 짧거나 구어체여도 반드시 검색어를 만듭니다.
+   - 사람의 증상·질병·검사·치료
+   - 약의 주성분·효능·부작용·상호작용
+   - 간호·투약·환자 관찰처럼 의료 현장의 실무"""
 
 # 확장 결과가 검색어가 아니라 거부·설명 문구인 경우를 걸러 낸다 (이런 문구가 검색어로 쓰이면 검색이 망가진다)
 _REFUSAL = re.compile(
@@ -165,7 +173,38 @@ _search_kind = (
 
 
 def _log(msg):
+    """stdout 로그 (Colab에서는 stdout이 곧 로그).
+    #6 원칙 "입력 내용은 저장하지 않는다": 질문·검색어·답변 원문과 예외 메시지(입력이 섞일 수 있음)는 넣지 않는다.
+    질문에서 파생된 텍스트는 길이만, 오류는 _err_label()(예외 종류 + HTTP 상태 코드)만 남긴다."""
     print(f"[generate] {msg}", flush=True)
+
+
+def _err_label(exc):
+    """예외 → "ClientError 429" 처럼 예외 종류와 HTTP 상태 코드만 (메시지 본문은 쓰지 않는다)."""
+    code = getattr(exc, "code", None)
+    if not isinstance(code, int):
+        code = getattr(exc, "status_code", None)
+    if not isinstance(code, int):
+        m = re.match(r"\s*(\d{3})\b", str(exc))  # "429 RESOURCE_EXHAUSTED ..." 형태의 앞 숫자만
+        code = int(m.group(1)) if m else None
+    return type(exc).__name__ + (f" {code}" if code else "")
+
+
+def _quota_kind(exc):
+    """429 한도 초과의 종류: "credit"(선결제 잔액 소진) | "day"(PerDay) | "minute"(PerMinute) | "other" | None.
+    scripts/gemini_usage.quota_kind 와 같은 규칙 (서비스 모듈이 scripts를 import하지 않도록 따로 둔다).
+    예외 메시지는 판정에만 쓰고 출력하지 않는다."""
+    msg = str(exc)
+    low = msg.lower()
+    if "prepayment" in low and "depleted" in low:
+        return "credit"
+    if "RESOURCE_EXHAUSTED" not in msg and "429" not in msg[:12]:
+        return None
+    if "PerDay" in msg:
+        return "day"
+    if "PerMinute" in msg:
+        return "minute"
+    return "other"
 
 
 def _fake_search(question, k=5):
@@ -252,6 +291,13 @@ def _call(prompt, system, retries=3, json_mode=False):
             return (r.text or "").strip()
         except Exception as e:
             msg = str(e)
+            # 하루 한도(PerDay)·선결제 잔액 소진은 재시도해도 소용없고 한도·응답 시간만 쓴다 → 바로 실패
+            # (분당 한도 PerMinute와 5xx·시간 초과는 아래에서 그대로 재시도)
+            kind = _quota_kind(e)
+            if kind in ("day", "credit"):
+                why = "하루 한도 소진" if kind == "day" else "선결제 잔액 소진"
+                _log(f"호출 실패 ({_err_label(e)}, {why}) → 재시도 없이 중단")
+                raise
             retry = any(
                 c in msg
                 for c in (
@@ -268,7 +314,7 @@ def _call(prompt, system, retries=3, json_mode=False):
             if not retry or i == retries - 1:
                 raise
             wait = 5 * 2**i
-            _log(f"호출 실패 ({msg[:60]}...) → {wait}초 후 재시도")
+            _log(f"호출 실패 ({_err_label(e)}) → {wait}초 후 재시도")
             time.sleep(wait)
 
 
@@ -307,7 +353,7 @@ def parse_expansion(raw, question):
         if not q or q.upper() == EXPAND_NONE:
             continue
         if len(q) > _EXPAND_MAX_CHARS or _REFUSAL.search(q):
-            _log(f"확장 검색어에서 거부·설명 문구 제외: {q[:40]!r}")
+            _log(f"확장 검색어에서 거부·설명 문구 제외 (len={len(q)})")
             continue
         if q not in queries:
             queries.append(q)
@@ -327,11 +373,11 @@ def expand_query(question):
     try:
         raw = _call(question, SYS_QUERY, retries=1)  # JSON 출력 모드 해제 (NONE 한 단어를 낼 수 있게)
     except Exception as e:
-        _log(f"검색어 확장 실패 → 원 질문만 사용 ({str(e)[:60]})")
+        _log(f"검색어 확장 실패 → 원 질문만 사용 ({_err_label(e)})")
         return [question]
     queries = parse_expansion(raw, question)
     if queries is None:
-        _log(f"검색어 확장 결과를 쓸 수 없음 → 원 질문만 사용 ({raw[:60]!r})")
+        _log(f"검색어 확장 결과를 쓸 수 없음 → 원 질문만 사용 (len={len(raw or '')})")
         return [question]
     if not queries:
         _log("검색어 확장 NONE → 문헌으로 답할 수 없는 질문")
@@ -383,27 +429,29 @@ def route(message, history=None):
     """사용자 입력을 분류하고, 후속 질문이면 독립된 질문으로 다시 쓴다.
 
     history: 최근 대화 [{"role": "user"|"assistant", "content": "..."}] (오래된 것 → 최근 순)
-    → {"intent", "query", "reply"}
+    → {"intent", "query", "reply"} (+ 분류에 실패했으면 "fallback": True)
        intent: "smalltalk" | "medical" | "followup" | "off_topic"
        query : 검색·진료과 추천에 쓸 독립된 질문 (medical/followup만. 나머지는 "")
        reply : smalltalk / off_topic 일 때 화면에 보낼 짧은 응답
-    분류에 실패하면 medical + 원 입력으로 돌려준다 (예전 흐름과 같아짐).
+    분류에 실패하면 medical + 원 입력에 fallback=True를 붙여 돌려준다 (예전 흐름과 같아짐).
+    app.chat()은 fallback이면서 확장이 NONE(보류 상황 A)이면 무관 질문이었을 수 있어 진료과 추천을 숨긴다.
     """
     if _client is None:
         raise RuntimeError("먼저 generate.setup()을 실행하세요")
 
-    fallback = {"intent": "medical", "query": message, "reply": ""}
+    fallback = {"intent": "medical", "query": message, "reply": "", "fallback": True}
     hist = _format_history(history)
     prompt = f"[이전 대화]\n{hist or '(없음)'}\n\n[현재 입력]\n{message}"
     try:
         raw = _call(prompt, SYS_ROUTE, retries=2, json_mode=True)
         d = json.loads(raw[raw.find("{") : raw.rfind("}") + 1])
     except Exception as e:
-        _log(f"의도 분류 실패 → 의학 질문으로 처리 ({str(e)[:60]})")
+        _log(f"의도 분류 실패 → 의학 질문으로 처리 ({_err_label(e)})")
         return fallback
 
     intent = str(d.get("intent") or "").strip().lower()
     if intent not in INTENTS:
+        _log(f"의도 분류 결과를 알 수 없음 → 의학 질문으로 처리 (len={len(intent)})")
         return fallback
     query = str(d.get("query") or "").strip()
     reply = str(d.get("reply") or "").strip()
