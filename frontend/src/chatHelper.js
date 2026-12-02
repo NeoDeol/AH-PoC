@@ -1,38 +1,18 @@
-const SNIPPET_CHARS = 80; // 참고 근거 본문 미리보기 글자 수
-
-// 답변에 실제로 인용된 자료([1], [3] 등)만 고른다
-function citedSources(insufficient, sources) {
+// 답변에 실제로 인용된 자료([1], [3] 등)만 골라 화면용으로 정리한다.
+// 화면에서는 "참고 근거" 아래에 번호 버튼만 보여주고, 누른 번호의 전문을 펼친다.
+// → [{ num, label, src, text }]
+export function citedSourceList(insufficient, sources) {
   if (insufficient || !Array.isArray(sources)) return [];
-  return sources.filter((s) => s.cited);
-}
-
-// 인용된 근거 중 본문이 잘린 것이 있으면 "자세히 보기" 버튼을 보여준다
-export function hasMoreSourceDetail(insufficient, sources) {
-  return citedSources(insufficient, sources).some(
-    (s) => (s.text || '').replace(/\s+/g, ' ').trim().length > SNIPPET_CHARS
-  );
-}
-
-// full=false: 본문 앞부분만 / full=true: 본문 전체
-export function formatAnswerWithSources(answer, insufficient, sources, full = false) {
-  const baseText = answer || '';
-  const cited = citedSources(insufficient, sources);
-  if (cited.length === 0) {
-    return baseText;
-  }
-
-  const lines = cited.map((s) => {
-    const label = s.evidence_label
-      ? `${s.evidence_type ? `${s.evidence_type} · ` : ''}${s.evidence_label}`
-      : s.evidence_type || '근거';
-    const text = (s.text || '').replace(/\s+/g, ' ').trim();
-    const shown =
-      full || text.length <= SNIPPET_CHARS ? text : `${text.slice(0, SNIPPET_CHARS)}…`;
-    const snippet = shown ? ` — ${shown}` : '';
-    return `- **[${s.num}] ${label}** (${s.src || '출처 미상'})${snippet}`;
-  });
-
-  return `${baseText}\n\n---\n**참고 근거**\n${lines.join('\n')}`;
+  return sources
+    .filter((s) => s && s.cited)
+    .map((s) => ({
+      num: s.num,
+      label: s.evidence_label
+        ? `${s.evidence_type ? `${s.evidence_type} · ` : ''}${s.evidence_label}`
+        : s.evidence_type || '근거',
+      src: s.src || '출처 미상',
+      text: (s.text || '').trim(),
+    }));
 }
 // 응급 안내(emergency.notices)를 본문 앞/뒤로 나눈다.
 // - E1, E1_MENTAL, E2 → 본문 앞 (서버가 준 순서 그대로, E1이 먼저 온다)

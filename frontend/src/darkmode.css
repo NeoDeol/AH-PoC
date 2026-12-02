@@ -121,3 +121,29 @@ body.dark-mode {
   border-color: #34476b;
   border-left-color: #6b8fd6;
 }
+
+/* 다크모드 참고 근거 */
+.chat-container.dark .sources,
+.chat-container.dark .bot-message hr {
+  border-top-color: #444;
+}
+
+.chat-container.dark .source-btn {
+  background: #2c2c2c;
+  border-color: #5e7399;
+  color: #bfdbfe;
+}
+
+.chat-container.dark .source-btn.active {
+  background: #4f6282;
+  color: #ffffff;
+}
+
+.chat-container.dark .source-detail {
+  background: #232323;
+  border-color: #3a3a3a;
+}
+
+.chat-container.dark .source-src {
+  color: #aaa;
+}
