@@ -30,15 +30,44 @@ def _h(name, lat):
     return {"name": name, "addr": "", "tel": "", "lat": lat, "lon": 127.0}
 
 
-def test_specialist_before_nearer_other_dept():
+def test_other_dept_clinics_excluded():
     hospitals = [
-        _h("서울아트피부과의원", 37.5001),     # 가장 가깝지만 다른 과
-        _h("성모예스내과의원", 37.5002),
-        _h("경희대학교병원", 37.5005),
+        _h("서울아트피부과의원", 37.5001),     # 가장 가깝지만 다른 과 → 제외
+        _h("성모예스내과의원", 37.5002),       # 다른 과 → 제외
+        _h("연세사랑의원", 37.5005),           # 상호명에 과 없음
         _h("김표한신경과의원", 37.5010),       # 가장 멀지만 해당 과
     ]
+    names = [h["name"] for h in rh._nearest(hospitals, 37.5, 127.0, 5, "신경과")]
+    assert names == ["김표한신경과의원", "연세사랑의원"]
+
+
+@pytest.mark.parametrize(
+    "name, kind, department, expected",
+    [
+        ("경희대학교병원", "A", "신경과", 0),          # 종합병원은 전문 의원과 같은 순위
+        ("연세사랑의원", "C", "신경과", 1),
+        ("베스트내과의원", "C", "신경과", 2),
+        ("용인서울요양병원", "D", "신경과", 3),        # 요양병원은 맨 뒤
+        ("굿모닝한방병원", "E", "신경과", 3),
+        ("OO신경과요양병원", "D", "신경과", 3),        # 이름에 과가 있어도 요양병원은 맨 뒤
+        ("조영준치과의원", "N", "구강악안면외과", 0),  # 구강악안면외과는 치과 인정
+        ("경희대학교치과병원", "M", "구강악안면외과", 0),
+        ("조영준치과의원", "N", "치과", 0),
+    ],
+)
+def test_relevance_by_kind(name, kind, department, expected):
+    assert rh._relevance({"name": name, "kind": kind}, department) == expected
+
+
+def test_general_hospital_ranks_with_specialists_by_distance():
+    hospitals = [
+        {**_h("토마스신경과의원", 37.52), "kind": "C"},
+        {**_h("용인서울요양병원", 37.5001), "kind": "D"},
+        {**_h("경희대학교병원", 37.507), "kind": "A"},
+        {**_h("연세사랑의원", 37.508), "kind": "C"},
+    ]
     names = [h["name"] for h in rh._nearest(hospitals, 37.5, 127.0, 4, "신경과")]
-    assert names == ["김표한신경과의원", "경희대학교병원", "서울아트피부과의원", "성모예스내과의원"]
+    assert names == ["경희대학교병원", "토마스신경과의원", "연세사랑의원", "용인서울요양병원"]
 
 
 def test_without_department_sorts_by_distance():
