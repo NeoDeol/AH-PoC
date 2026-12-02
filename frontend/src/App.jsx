@@ -11,6 +11,8 @@ import {
   formatDeptRecommendation,
   formatHospitals,
   canOfferHospitals,
+  splitNotices,
+  shouldShowAnswer,
 } from './chatHelper';
 import { smallTalkReply } from './smallTalk';
 
@@ -134,8 +136,14 @@ function App() {
       // 목업 모드: 답변·근거·진료과 모두 Gemini가 만든 예시라는 안내를 붙인다
       const deptText =
         formatDeptRecommendation(data.hospital) + (USE_MOCK ? MOCK_NOTICE : '');
-      const botText =
-        formatAnswerWithSources(data.answer, insufficient, data.sources) + deptText;
+      // 응급 안내는 본문과 따로 그린다 (E1·E1_MENTAL·E2는 앞, MENTAL_INFO는 뒤)
+      const { before: noticesBefore, after: noticesAfter } = splitNotices(data.emergency);
+      // 응급 턴에서 answer가 비었거나 insufficient이면 본문을 숨긴다
+      const showAnswer = shouldShowAnswer(data.answer, insufficient, data.emergency);
+      const botText = showAnswer
+        ? formatAnswerWithSources(data.answer, insufficient, data.sources) + deptText
+        : // 본문이 없으면 진료과 안내 앞의 구분선은 떼어낸다
+          deptText.replace(/^\s*---\s*/, '');
 
       setMessages((prev) => [
         ...prev,
@@ -143,8 +151,10 @@ function App() {
           id: Date.now() + 1,
           sender: 'bot',
           text: botText,
+          noticesBefore,
+          noticesAfter,
           // "자세한 근거 보기"를 누르면 본문 전체로 다시 그린다
-          detail: hasMoreSourceDetail(insufficient, data.sources)
+          detail: showAnswer && hasMoreSourceDetail(insufficient, data.sources)
             ? {
                 fullText:
                   formatAnswerWithSources(data.answer, insufficient, data.sources, true) +
@@ -287,6 +297,18 @@ function App() {
     return { __html: html };
   };
 
+  // 응급 안내 말풍선들. 문구는 서버의 text를 그대로 marked로 그린다.
+  // 등급별 색은 notice-E1 / notice-E1_MENTAL / notice-E2 / notice-MENTAL_INFO 클래스로 구분한다.
+  const renderNotices = (notices) =>
+    (notices || []).map((n, i) => (
+      <div
+        key={`${n.type}-${i}`}
+        className={`message bot-message markdown notice notice-${n.type}`}
+        role={n.type === 'MENTAL_INFO' ? 'note' : 'alert'}
+        dangerouslySetInnerHTML={renderMarkdown(n.text)}
+      />
+    ));
+
   return (
     <div className={`chat-container ${isDarkMode ? 'dark' : ''}`}>
       {/* 헤더 영역 */}
@@ -374,12 +396,16 @@ function App() {
                   className="bot-profile"
                 />
                 <div className="bot-content">
-                  <div
-                    className="message bot-message markdown"
-                    dangerouslySetInnerHTML={renderMarkdown(
-                      msg.detail && msg.showDetail ? msg.detail.fullText : msg.text
-                    )}
-                  />
+                  {renderNotices(msg.noticesBefore)}
+                  {(msg.text || '').trim() && (
+                    <div
+                      className="message bot-message markdown"
+                      dangerouslySetInnerHTML={renderMarkdown(
+                        msg.detail && msg.showDetail ? msg.detail.fullText : msg.text
+                      )}
+                    />
+                  )}
+                  {renderNotices(msg.noticesAfter)}
                   {msg.detail && (
                     <div className="offer-buttons">
                       <button
