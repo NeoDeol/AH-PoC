@@ -6,8 +6,7 @@ import botProfile from './botprofile.png';
 import './App.css';
 import './darkmode.css';
 import {
-  formatAnswerWithSources,
-  hasMoreSourceDetail,
+  citedSourceList,
   formatDeptRecommendation,
   formatHospitals,
   canOfferHospitals,
@@ -166,10 +165,10 @@ function App() {
       const { before: noticesBefore, after: noticesAfter } = splitNotices(data.emergency);
       // 응급 턴에서 answer가 비었거나 insufficient이면 본문을 숨긴다
       const showAnswer = shouldShowAnswer(data.answer, insufficient, data.emergency);
-      const botText = showAnswer
-        ? formatAnswerWithSources(data.answer, insufficient, data.sources) + deptText
-        : // 본문이 없으면 진료과 안내 앞의 구분선은 떼어낸다
-          deptText.replace(/^\s*---\s*/, '');
+      // 말풍선 순서: 답변 → 참고 근거(번호 버튼) → 진료과 안내
+      // 본문이 없으면 진료과 안내 앞의 구분선은 떼어낸다
+      const botText = showAnswer ? data.answer || '' : '';
+      const tailText = showAnswer ? deptText : deptText.replace(/^\s*---\s*/, '');
 
       setMessages((prev) => [
         ...prev,
@@ -177,17 +176,11 @@ function App() {
           id: Date.now() + 1,
           sender: 'bot',
           text: botText,
+          tailText,
           noticesBefore,
           noticesAfter,
-          // "자세한 근거 보기"를 누르면 본문 전체로 다시 그린다
-          detail: showAnswer && hasMoreSourceDetail(insufficient, data.sources)
-            ? {
-                fullText:
-                  formatAnswerWithSources(data.answer, insufficient, data.sources, true) +
-                  deptText,
-              }
-            : null,
-          showDetail: false,
+          sources: showAnswer ? citedSourceList(insufficient, data.sources) : [],
+          openSource: null, // 펼친 근거 번호 (없으면 null)
           // 진료과가 정해졌거나 응급이면 병원 검색 버튼을 붙인다
           hospitalOffer: canOfferHospitals(data.hospital) ? data.hospital : null,
           offerAnswered: false,
@@ -215,10 +208,12 @@ function App() {
     ]);
   };
 
-  // "자세한 근거 보기 / 근거 접기" 버튼
-  const toggleSourceDetail = (msgId) => {
+  // 참고 근거 번호 버튼: 누르면 그 근거 전문을 펼치고, 같은 번호를 다시 누르면 접는다
+  const toggleSource = (msgId, num) => {
     setMessages((prev) =>
-      prev.map((m) => (m.id === msgId ? { ...m, showDetail: !m.showDetail } : m))
+      prev.map((m) =>
+        m.id === msgId ? { ...m, openSource: m.openSource === num ? null : num } : m
+      )
     );
   };
 
@@ -323,6 +318,44 @@ function App() {
     return { __html: html };
   };
 
+  // 참고 근거: 번호 버튼만 보여주고, 누른 번호의 제목·출처·전문을 아래에 펼친다.
+  // 전문은 마크다운이 아닌 일반 텍스트로 그린다 (원문 줄바꿈 유지).
+  const renderSources = (msg) => {
+    const list = msg.sources || [];
+    if (list.length === 0) return null;
+    const open = list.find((s) => s.num === msg.openSource);
+    return (
+      <div className="sources">
+        <div className="sources-title">참고 근거</div>
+        <div className="source-buttons">
+          {list.map((s) => (
+            <button
+              key={s.num}
+              type="button"
+              className={`source-btn ${msg.openSource === s.num ? 'active' : ''}`}
+              onClick={() => toggleSource(msg.id, s.num)}
+              aria-expanded={msg.openSource === s.num}
+              title={`${s.label} (${s.src})`}
+            >
+              [{s.num}]
+            </button>
+          ))}
+        </div>
+        {open && (
+          <div className="source-detail">
+            <div className="source-head">
+              <strong>
+                [{open.num}] {open.label}
+              </strong>{' '}
+              <span className="source-src">({open.src})</span>
+            </div>
+            <div className="source-text">{open.text || '본문이 없습니다.'}</div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   // 응급 안내 말풍선들. 문구는 서버의 text를 그대로 marked로 그린다.
   // 등급별 색은 notice-E1 / notice-E1_MENTAL / notice-E2 / notice-MENTAL_INFO 클래스로 구분한다.
   const renderNotices = (notices) =>
@@ -423,25 +456,24 @@ function App() {
                 />
                 <div className="bot-content">
                   {renderNotices(msg.noticesBefore)}
-                  {(msg.text || '').trim() && (
-                    <div
-                      className="message bot-message markdown"
-                      dangerouslySetInnerHTML={renderMarkdown(
-                        msg.detail && msg.showDetail ? msg.detail.fullText : msg.text
+                  {((msg.text || '').trim() || (msg.tailText || '').trim()) && (
+                    <div className="message bot-message">
+                      {(msg.text || '').trim() && (
+                        <div
+                          className="markdown"
+                          dangerouslySetInnerHTML={renderMarkdown(msg.text)}
+                        />
                       )}
-                    />
-                  )}
-                  {renderNotices(msg.noticesAfter)}
-                  {msg.detail && (
-                    <div className="offer-buttons">
-                      <button
-                        className="offer-btn"
-                        onClick={() => toggleSourceDetail(msg.id)}
-                      >
-                        {msg.showDetail ? '근거 접기' : '자세한 근거 보기'}
-                      </button>
+                      {renderSources(msg)}
+                      {(msg.tailText || '').trim() && (
+                        <div
+                          className="markdown"
+                          dangerouslySetInnerHTML={renderMarkdown(msg.tailText)}
+                        />
+                      )}
                     </div>
                   )}
+                  {renderNotices(msg.noticesAfter)}
                   {msg.hospitalOffer && !msg.offerAnswered && (
                     <div className="offer-buttons">
                       <button
