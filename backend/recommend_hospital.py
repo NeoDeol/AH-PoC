@@ -1,3 +1,4 @@
+from .dept_codes import DEPT_CODES
 from .recommend_dept import recommend_dept
 from .hospital import (
     find_hospitals,
@@ -12,8 +13,67 @@ from .hospital import (
 SEARCH_ROWS = 1000
 
 
-def _nearest(hospitals, lat, lon, top_k):
-    """병원 목록에 거리(km)를 붙이고 가까운 순으로 top_k개 반환한다."""
+# 병원 이름에 쓰이는 옛 이름·줄임말 → 진료과
+_NAME_ALIASES = {
+    "소아과": "소아청소년과",
+    "정신과": "정신건강의학과",
+    "신경정신과": "정신건강의학과",
+    "신경내과": "신경과",
+    "비뇨의학과": "비뇨기과",
+    "통증의학과": "마취통증의학과",
+}
+
+# 긴 이름부터 찾아야 '정형외과' 안의 '외과', '신경내과' 안의 '내과'를 따로 세지 않는다
+_NAME_KEYS = sorted(
+    [(name, name) for name in DEPT_CODES] + list(_NAME_ALIASES.items()),
+    key=lambda kv: len(kv[0]),
+    reverse=True,
+)
+
+
+def _depts_in_name(name):
+    """병원 이름에 들어 있는 진료과 집합 (예: '서울아트피부과의원' → {'피부과'})."""
+    found = set()
+    claimed = [False] * len(name)
+
+    for key, dept in _NAME_KEYS:
+        start = name.find(key)
+        while start != -1:
+            end = start + len(key)
+            if not any(claimed[start:end]):
+                found.add(dept)
+                for i in range(start, end):
+                    claimed[i] = True
+            start = name.find(key, end)
+
+    return found
+
+
+def _relevance(hospital, department):
+    """
+    진료과 적합도 (작을수록 우선).
+
+    API의 진료과목(QD) 검색은 '그 과목을 진료과목으로 등록한 곳'을 모두 돌려준다.
+    그래서 신경과로 검색해도 신경과를 함께 등록한 피부과·내과 의원이 섞여 나오고,
+    거리순으로만 자르면 이런 곳이 위로 올라온다. 이름으로 전문 과목을 구분한다.
+        0: 이름에 추천 진료과가 들어 있음 (예: OO신경과의원)
+        1: 이름에 진료과가 없음 (종합병원·대학병원·일반 의원 등)
+        2: 이름에 다른 진료과만 들어 있음 (예: 신경과 검색의 OO내과의원)
+    """
+    in_name = _depts_in_name(hospital.get("name") or "")
+    if department in in_name:
+        return 0
+    if not in_name:
+        return 1
+    return 2
+
+
+def _nearest(hospitals, lat, lon, top_k, department=None):
+    """
+    병원 목록에 거리(km)를 붙이고 top_k개 반환한다.
+
+    department가 있으면 진료과 적합도(_relevance)가 높은 곳을 먼저, 같은 적합도 안에서는 가까운 순.
+    """
     with_distance = []
 
     for h in hospitals:
@@ -25,7 +85,10 @@ def _nearest(hospitals, lat, lon, top_k):
         )
         with_distance.append(h)
 
-    with_distance.sort(key=lambda h: h["distance_km"])
+    if department:
+        with_distance.sort(key=lambda h: (_relevance(h, department), h["distance_km"]))
+    else:
+        with_distance.sort(key=lambda h: h["distance_km"])
 
     return with_distance[:top_k]
 
@@ -133,7 +196,7 @@ def find_nearby(dept, lat=None, lon=None, top_k=5):
         return result
 
     hospitals = _search_by_region(dept["dept_code"], region)
-    result["hospitals"] = _nearest(hospitals, lat, lon, top_k)
+    result["hospitals"] = _nearest(hospitals, lat, lon, top_k, dept["department"])
 
     if not result["hospitals"]:
         result["message"] = "근처에서 해당 진료과 병원을 찾지 못했습니다."
