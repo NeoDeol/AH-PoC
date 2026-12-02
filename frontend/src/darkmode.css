@@ -99,3 +99,25 @@ body.dark-mode {
   border-color: transparent;
   color: #ffffff;
 }
+
+/* 다크모드 응급 안내 */
+.chat-container.dark .bot-content .notice-E1,
+.chat-container.dark .bot-content .notice-E1_MENTAL {
+  background-color: #3a1d1d;
+  color: #fecaca;
+  border-color: #7f2d2d;
+  border-left-color: #f05252;
+}
+
+.chat-container.dark .bot-content .notice-E2 {
+  background-color: #3a3220;
+  color: #fde68a;
+  border-left-color: #d4a017;
+}
+
+.chat-container.dark .bot-content .notice-MENTAL_INFO {
+  background-color: #1f2a3d;
+  color: #bfdbfe;
+  border-color: #34476b;
+  border-left-color: #6b8fd6;
+}

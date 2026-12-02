@@ -504,3 +504,32 @@ input[type="range"]::-moz-range-thumb {
   opacity: 0.5;
   cursor: default;
 }
+
+/* 응급 안내 (emergency.notices) — 등급별로 구분 */
+.bot-content .notice {
+  border-left: 4px solid transparent;
+}
+
+/* E1·E1-정신: 즉시 행동이 필요한 안내라 가장 강하게 */
+.bot-content .notice-E1,
+.bot-content .notice-E1_MENTAL {
+  background-color: #fdecec;
+  color: #7f1d1d;
+  border: 1px solid #f19999;
+  border-left: 4px solid #d93025;
+}
+
+/* E2: 주의 안내라 약하게 */
+.bot-content .notice-E2 {
+  background-color: #fff8e6;
+  color: #6b4e00;
+  border-left-color: #f0b429;
+}
+
+/* MENTAL_INFO: 상담 전화 안내 상자 */
+.bot-content .notice-MENTAL_INFO {
+  background-color: #eef4ff;
+  color: #1e3a6e;
+  border: 1px solid #c7d7f5;
+  border-left: 4px solid #5478c4;
+}

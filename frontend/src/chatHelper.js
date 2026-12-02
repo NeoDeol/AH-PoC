@@ -34,6 +34,29 @@ export function formatAnswerWithSources(answer, insufficient, sources, full = fa
 
   return `${baseText}\n\n---\n**참고 근거**\n${lines.join('\n')}`;
 }
+// 응급 안내(emergency.notices)를 본문 앞/뒤로 나눈다.
+// - E1, E1_MENTAL, E2 → 본문 앞 (서버가 준 순서 그대로, E1이 먼저 온다)
+// - MENTAL_INFO(상담 전화 안내) → 본문 뒤
+// 문구는 서버의 text를 그대로 쓰고, 화면에서는 answer처럼 marked로 그린다.
+// 모르는 type이 오더라도 안내를 놓치지 않도록 본문 앞에 둔다.
+export function splitNotices(emergency) {
+  const notices = Array.isArray(emergency?.notices) ? emergency.notices : [];
+  const valid = notices.filter((n) => n && typeof n.text === 'string' && n.text.trim());
+  return {
+    before: valid.filter((n) => n.type !== 'MENTAL_INFO'),
+    after: valid.filter((n) => n.type === 'MENTAL_INFO'),
+  };
+}
+
+// 본문(answer)을 말풍선으로 그릴지 판단한다.
+// 응급 안내가 있는 턴에서는 answer가 비었거나 insufficient이면 본문을 숨겨
+// 빈 말풍선이나 "답변을 생성하지 못했습니다" 문구가 안내와 같이 나오지 않게 한다.
+export function shouldShowAnswer(answer, insufficient, emergency) {
+  if (!emergency) return true;
+  if (insufficient) return false;
+  return Boolean((answer || '').trim());
+}
+
 // 진료과 추천 결과를 병원 검색 제안이 가능한지 판단한다.
 // 응급이거나 진료과가 정해졌을 때만 병원 검색 버튼을 보여준다.
 export function canOfferHospitals(dept) {
