@@ -46,9 +46,9 @@
 | 이름 | 기본값 | 설명 |
 |---|---|---|
 | `EMERGENCY_GEMINI_TIMEOUT` | `3` | Gemini 분류 최대 대기(초). 넘으면 키워드 결과만 사용. 판정 모델은 `gemini-3.5-flash-lite`(호출 p95 0.76초, 2026-12-01 Colab 실측) |
-| `EMERGENCY_NOTICE_IN_ANSWER` | `1` | `1`이면 안내 문구를 `answer` 본문에도 붙임. 프론트가 `emergency` 필드를 직접 표시하게 되면 `0`으로 끔 |
+| `EMERGENCY_NOTICE_IN_ANSWER` | `0` | `1`이면 안내 문구를 `answer` 본문에도 붙임. 프론트가 `emergency` 필드를 직접 표시하므로 기본은 끔 (켜면 안내가 두 번 나옴) |
 
-- **테스트**: 저장소 루트에서 `python -m unittest tests.test_emergency tests.test_chat_emergency tests.test_hardening tests.test_model_tools tests.test_compare_run tests.test_followup_1201 tests.test_rerun_reuse tests.test_eval_v2` (Gemini 호출 없음).
+- **테스트**: 저장소 루트에서 `python -m unittest tests.test_emergency tests.test_chat_emergency tests.test_hardening tests.test_model_tools tests.test_compare_run tests.test_followup_1201 tests.test_rerun_reuse tests.test_abstain_routing tests.test_generate_log_quota` (Gemini 호출 없음).
 - **토큰·비용 집계**: `scripts/eval_emergency_live.py`는 Gemini를 켠 실행의 요약에 모델별 호출 수·토큰·추정 비용을 붙인다 (토큰 수만 기록, 질문 원문 없음).
 - **답변 모델 비교**: `scripts/eval_answer_models.py` (Colab, 검색 인덱스 필요). 먼저 `--dry-run`으로 예상 호출 수·비용을 보고, 예상 비용이 `--max-cost`(기본 $5)를 넘으면 실행하지 않는다. `generate.py`는 수정하지 않는다.
 - **실서버(Gemini) 확인**: Colab에서 `python scripts/eval_emergency_live.py` (사용법은 파일 상단 설명). 무료 등급은 모델당 하루 요청 수 제한이 있어 한 번에 Gemini를 약 86회 호출합니다 (문서 6절 + 오탐·미탐 + 이번 요청 + 프롬프트 단서 낱말을 피한 "보류 세트" 21문항). 보류 세트는 최종 판정(키워드 ∪ Gemini)과 Gemini 단독 판정의 놓침·과탐을 따로 보여 줍니다. `--preflight`를 붙이면 본 실행 전에 Gemini를 1회만 호출해 한도를 확인하고, 실패하면 본 실행 없이 종료합니다. 하루 한도(PerDay) 429는 첫 1건에서 바로 중단하고 이어서 할 `--start` 번호를 알려 줍니다. 요약에는 기대와 다른 케이스가 키워드 미탐·Gemini 과탐·Gemini 미탐·최종 불일치로 나뉘어 나옵니다.
