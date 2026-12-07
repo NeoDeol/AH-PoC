@@ -609,3 +609,31 @@ class RemoveNotEmergencyClaims(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewFollowup1202(unittest.TestCase):
+    """2026-12-02 항목별 확인: 고위험 약물은 적은 개수라도 더 먹었으면 1-다-2, 생리 출혈 + 어지러움은 1-마"""
+
+    def test_high_risk_drug_small_count_or_extra_dose(self):
+        for q in [
+            "수면제 3알 먹었어요",
+            "졸피뎀 두 알 더 먹었어요",
+            "인슐린을 실수로 두 번 맞았어요",
+            "와파린을 또 먹었어요",
+        ]:
+            with self.subTest(q=q):
+                assert_taken(self, kw(q))
+
+    def test_high_risk_drug_normal_dose_not_applicable(self):
+        for q in ["수면제 한 알 먹었는데 잠이 안 와요", "와파린 한 알 먹었어요", "수면제 두 알 먹어도 되나요"]:
+            with self.subTest(q=q):
+                self.assertNotIn("1-다-2", kw(q).items)
+
+    def test_menstrual_bleeding_with_dizziness_is_1_ma(self):
+        a = kw("생리 피가 너무 많아서 어지러워요")
+        self.assertEqual(a.level, "E1")
+        self.assertIn("1-마", a.items)
+
+    def test_menstrual_bleeding_alone_still_excluded(self):
+        self.assertNotIn("1-마", kw("생리 피가 너무 많아요").items)
+        self.assertNotIn("1-마", kw("생리 때 피가 많이 나요").items)

@@ -6,11 +6,12 @@ import botProfile from './botprofile.png';
 import './App.css';
 import './darkmode.css';
 import {
-  formatAnswerWithSources,
-  hasMoreSourceDetail,
+  citedSourceList,
   formatDeptRecommendation,
   formatHospitals,
   canOfferHospitals,
+  splitNotices,
+  shouldShowAnswer,
 } from './chatHelper';
 import { smallTalkReply } from './smallTalk';
 
@@ -24,6 +25,32 @@ const CHAT_URL = USE_MOCK ? '/mock-api/chat' : `${API_BASE_URL}/api/chat`;
 const HOSPITALS_URL = `${API_BASE_URL}/api/hospitals`;
 const MOCK_NOTICE =
   '\n\n_(답변·참고 근거·추천 진료과는 Gemini가 생성한 예시 데이터이며 실제 검색 결과가 아닙니다.)_';
+
+// 대화 구분용 ID. 보내지 않으면 서버가 IP로 사용자를 구분해서
+// 같은 와이파이 사용자끼리 대화 기록·위기 판정(E1-정신 30분 표시)이 섞인다.
+// sessionStorage에 두어 같은 탭에서는 새로고침해도 유지되고, 새 탭을 열면 새 세션이 된다.
+const SESSION_KEY = 'ahpoc_session_id';
+
+const newSessionId = () => {
+  // randomUUID는 localhost·HTTPS에서만 있으므로 없으면 직접 만든다
+  if (window.crypto?.randomUUID) return window.crypto.randomUUID();
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+};
+
+const getSessionId = () => {
+  try {
+    let id = window.sessionStorage.getItem(SESSION_KEY);
+    if (!id) {
+      id = newSessionId();
+      window.sessionStorage.setItem(SESSION_KEY, id);
+    }
+    return id;
+  } catch {
+    // 저장소를 못 쓰는 환경(사생활 보호 모드 등)에서는 페이지를 연 동안만 유지한다
+    if (!getSessionId.fallback) getSessionId.fallback = newSessionId();
+    return getSessionId.fallback;
+  }
+};
 
 // 위치를 못 받은 이유별 안내 문구
 const LOCATION_ERRORS = {
@@ -123,7 +150,7 @@ function App() {
       const response = await fetch(CHAT_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: trimmed }),
+        body: JSON.stringify({ message: trimmed, session_id: getSessionId() }),
       });
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`);
@@ -134,8 +161,14 @@ function App() {
       // 목업 모드: 답변·근거·진료과 모두 Gemini가 만든 예시라는 안내를 붙인다
       const deptText =
         formatDeptRecommendation(data.hospital) + (USE_MOCK ? MOCK_NOTICE : '');
-      const botText =
-        formatAnswerWithSources(data.answer, insufficient, data.sources) + deptText;
+      // 응급 안내는 본문과 따로 그린다 (E1·E1_MENTAL·E2는 앞, MENTAL_INFO는 뒤)
+      const { before: noticesBefore, after: noticesAfter } = splitNotices(data.emergency);
+      // 응급 턴에서 answer가 비었거나 insufficient이면 본문을 숨긴다
+      const showAnswer = shouldShowAnswer(data.answer, insufficient, data.emergency);
+      // 말풍선 순서: 답변 → 참고 근거(번호 버튼) → 진료과 안내
+      // 본문이 없으면 진료과 안내 앞의 구분선은 떼어낸다
+      const botText = showAnswer ? data.answer || '' : '';
+      const tailText = showAnswer ? deptText : deptText.replace(/^\s*---\s*/, '');
 
       setMessages((prev) => [
         ...prev,
@@ -143,15 +176,11 @@ function App() {
           id: Date.now() + 1,
           sender: 'bot',
           text: botText,
-          // "자세한 근거 보기"를 누르면 본문 전체로 다시 그린다
-          detail: hasMoreSourceDetail(insufficient, data.sources)
-            ? {
-                fullText:
-                  formatAnswerWithSources(data.answer, insufficient, data.sources, true) +
-                  deptText,
-              }
-            : null,
-          showDetail: false,
+          tailText,
+          noticesBefore,
+          noticesAfter,
+          sources: showAnswer ? citedSourceList(insufficient, data.sources) : [],
+          openSource: null, // 펼친 근거 번호 (없으면 null)
           // 진료과가 정해졌거나 응급이면 병원 검색 버튼을 붙인다
           hospitalOffer: canOfferHospitals(data.hospital) ? data.hospital : null,
           offerAnswered: false,
@@ -179,10 +208,12 @@ function App() {
     ]);
   };
 
-  // "자세한 근거 보기 / 근거 접기" 버튼
-  const toggleSourceDetail = (msgId) => {
+  // 참고 근거 번호 버튼: 누르면 그 근거 전문을 펼치고, 같은 번호를 다시 누르면 접는다
+  const toggleSource = (msgId, num) => {
     setMessages((prev) =>
-      prev.map((m) => (m.id === msgId ? { ...m, showDetail: !m.showDetail } : m))
+      prev.map((m) =>
+        m.id === msgId ? { ...m, openSource: m.openSource === num ? null : num } : m
+      )
     );
   };
 
@@ -287,6 +318,56 @@ function App() {
     return { __html: html };
   };
 
+  // 참고 근거: 번호 버튼만 보여주고, 누른 번호의 제목·출처·전문을 아래에 펼친다.
+  // 전문은 마크다운이 아닌 일반 텍스트로 그린다 (원문 줄바꿈 유지).
+  const renderSources = (msg) => {
+    const list = msg.sources || [];
+    if (list.length === 0) return null;
+    const open = list.find((s) => s.num === msg.openSource);
+    return (
+      <div className="sources">
+        <div className="sources-title">참고 근거</div>
+        <div className="source-buttons">
+          {list.map((s) => (
+            <button
+              key={s.num}
+              type="button"
+              className={`source-btn ${msg.openSource === s.num ? 'active' : ''}`}
+              onClick={() => toggleSource(msg.id, s.num)}
+              aria-expanded={msg.openSource === s.num}
+              title={`${s.label} (${s.src})`}
+            >
+              [{s.num}]
+            </button>
+          ))}
+        </div>
+        {open && (
+          <div className="source-detail">
+            <div className="source-head">
+              <strong>
+                [{open.num}] {open.label}
+              </strong>{' '}
+              <span className="source-src">({open.src})</span>
+            </div>
+            <div className="source-text">{open.text || '본문이 없습니다.'}</div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  // 응급 안내 말풍선들. 문구는 서버의 text를 그대로 marked로 그린다.
+  // 등급별 색은 notice-E1 / notice-E1_MENTAL / notice-E2 / notice-MENTAL_INFO 클래스로 구분한다.
+  const renderNotices = (notices) =>
+    (notices || []).map((n, i) => (
+      <div
+        key={`${n.type}-${i}`}
+        className={`message bot-message markdown notice notice-${n.type}`}
+        role={n.type === 'MENTAL_INFO' ? 'note' : 'alert'}
+        dangerouslySetInnerHTML={renderMarkdown(n.text)}
+      />
+    ));
+
   return (
     <div className={`chat-container ${isDarkMode ? 'dark' : ''}`}>
       {/* 헤더 영역 */}
@@ -374,22 +455,25 @@ function App() {
                   className="bot-profile"
                 />
                 <div className="bot-content">
-                  <div
-                    className="message bot-message markdown"
-                    dangerouslySetInnerHTML={renderMarkdown(
-                      msg.detail && msg.showDetail ? msg.detail.fullText : msg.text
-                    )}
-                  />
-                  {msg.detail && (
-                    <div className="offer-buttons">
-                      <button
-                        className="offer-btn"
-                        onClick={() => toggleSourceDetail(msg.id)}
-                      >
-                        {msg.showDetail ? '근거 접기' : '자세한 근거 보기'}
-                      </button>
+                  {renderNotices(msg.noticesBefore)}
+                  {((msg.text || '').trim() || (msg.tailText || '').trim()) && (
+                    <div className="message bot-message">
+                      {(msg.text || '').trim() && (
+                        <div
+                          className="markdown"
+                          dangerouslySetInnerHTML={renderMarkdown(msg.text)}
+                        />
+                      )}
+                      {renderSources(msg)}
+                      {(msg.tailText || '').trim() && (
+                        <div
+                          className="markdown"
+                          dangerouslySetInnerHTML={renderMarkdown(msg.tailText)}
+                        />
+                      )}
                     </div>
                   )}
+                  {renderNotices(msg.noticesAfter)}
                   {msg.hospitalOffer && !msg.offerAnswered && (
                     <div className="offer-buttons">
                       <button
@@ -445,6 +529,11 @@ function App() {
           전송
         </button>
       </div>
+      {/* 주의 문구: 의료 자문 없이 만든 응급 판정 기준이므로 항상 표시한다 */}
+      <p className="medical-disclaimer">
+        이 서비스는 의료 진단을 대신하지 않으며, 응급 여부 안내는 참고용입니다. 증상이 걱정되면 의료진과
+        상담하고, 위급하면 119에 연락하세요.
+      </p>
     </div>
   );
 }
