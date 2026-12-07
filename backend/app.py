@@ -30,8 +30,10 @@ AH-PoC  FastAPI 서버 (React ↔ Colab 연결)
        ├─ medical    → 검색 + 답변 ∥ 진료과 추천
        ├─ followup   → 이전 대화를 반영해 다시 쓴 질문으로 검색 + 답변 ∥ 진료과 추천
        └─ off_topic  → "의학 관련 질문만 도와드려요" 안내
+       (분류 실패·시간 초과 → medical로 진행. 이때 확장이 NONE(보류 상황 A)이면 무관 질문일 수 있어 진료과 추천은 숨긴다)
+    보류 문구 (generate.answer의 reason): not_answerable → 상황 A, low_score·no_evidence → 상황 B. 진료과 추천은 함께 표시
     응답의 emergency 필드: {level, flags, items, notices:[{type,text}]} 또는 null(NONE).
-    EMERGENCY_NOTICE_IN_ANSWER가 켜져 있으면 notices 문구를 answer 맨 앞에도 붙인다 (프론트가 emergency 필드를 그리기 전까지의 임시 처리).
+    EMERGENCY_NOTICE_IN_ANSWER=1이면 notices 문구를 answer 맨 앞에도 붙인다 (기본 0: 프론트가 emergency 필드를 직접 그림).
     개인정보: 사용자 입력 원문은 디스크·로그에 남기지 않는다. 후속 질문용으로 메모리에만 HISTORY_TTL(30분) 동안 보관한다.
     예외 로그에는 예외 종류만 남긴다 (예외 메시지·traceback에 입력이 섞일 수 있음).
     최근 대화: 요청에 history가 있으면 그것을 쓰고, 없으면(현재 프론트는 {message}만 보냄)
@@ -85,9 +87,9 @@ HISTORY_MAX_CLIENTS = 500  # 메모리 보호: 넘으면 가장 오래된 클라
 # (GEMINI_TIMEOUT_MS 환경변수는 진료과 추천도 쓰므로 건드리지 않고 generate에만 적용)
 GENERATE_TIMEOUT_MS = 15_000
 
-# 임시: 프론트가 emergency 필드를 그리기 전까지, 안내 문구(notices)를 answer 맨 앞에도 붙인다.
-# C가 emergency 필드를 반영하면 끈다 (환경변수 EMERGENCY_NOTICE_IN_ANSWER=0 또는 이 값을 False로).
-EMERGENCY_NOTICE_IN_ANSWER = os.environ.get("EMERGENCY_NOTICE_IN_ANSWER", "1").strip().lower() not in (
+# 안내 문구(notices)를 answer 맨 앞에도 붙일지. 기본은 끔(0): 프론트가 emergency 필드를 직접 그리므로
+# 켜면 안내가 두 번 나온다. emergency 필드를 그리지 못하는 클라이언트용으로만 EMERGENCY_NOTICE_IN_ANSWER=1.
+EMERGENCY_NOTICE_IN_ANSWER = os.environ.get("EMERGENCY_NOTICE_IN_ANSWER", "0").strip().lower() not in (
     "0",
     "false",
     "no",
@@ -310,8 +312,9 @@ def _log_error(what, exc):
 
 
 def _route(message, history):
-    """의도 분류. 클라이언트가 없거나 실패/시간 초과면 의학 질문 + 원 입력 (예전 흐름)."""
-    fallback = {"intent": "medical", "query": message, "reply": ""}
+    """의도 분류. 클라이언트가 없거나 실패/시간 초과면 의학 질문 + 원 입력 (예전 흐름).
+    실패로 의학 질문 처리한 경우는 "fallback": True (generate.route 안의 실패도 같은 표시를 붙인다)."""
+    fallback = {"intent": "medical", "query": message, "reply": "", "fallback": True}
     if generate._client is None:
         return fallback
     fut = _pool.submit(generate.route, message, history)
@@ -433,7 +436,8 @@ def chat(req: ChatRequest, request: Request):
         # E1이면 off_topic·잡담 문구를 내보내지 않는다 → 의학 질문으로 처리
         r = {"intent": "medical", "query": req.message, "reply": ""}
     intent, query = r["intent"], r["query"] or req.message
-    logger.info("intent=%s", intent)  # 질문 내용은 로그에 남기지 않는다
+    route_failed = bool(r.get("fallback"))
+    logger.info("intent=%s route_failed=%s", intent, route_failed)  # 질문 내용은 로그에 남기지 않는다
 
     # 인사·잡담 / 의학과 무관 → 검색·진료과 추천 없이 짧게 응답
     if intent in ("smalltalk", "off_topic"):
@@ -484,6 +488,13 @@ def chat(req: ChatRequest, request: Request):
     # 응급 안내와 어긋나므로 본문을 비우고 안내(notices)만 남긴다. (오류·시간 초과 안내는 보류가 아니므로 그대로 둔다)
     if is_e1 and ok and out.get("reason") in ("not_answerable", "low_score", "no_evidence"):
         out = {"answer": "", "insufficient": True, "sources": [], "reason": out["reason"]}
+
+    # 라우터 실패 + 확장 NONE(보류 상황 A): 라우터가 off_topic으로 걸렀어야 할 무관 질문일 수 있으므로
+    # 진료과 추천은 숨기고 A 문구만 낸다. 라우터가 정상이면 "소아과 추천" 같은 병원 행정 질문은 진료과 추천이 유용해 그대로 둔다.
+    # (E1은 위에서 본문을 비우고 응급의학과로 고정했으므로 적용하지 않는다)
+    if route_failed and not is_e1 and ok and out.get("reason") == "not_answerable":
+        logger.info("라우터 실패 + 확장 NONE → 진료과 추천 숨김")
+        hospital = None
 
     # "응급이 아니다" 단정 표현 제거 (Gemini가 만든 답변·진료과 추천 이유)
     body = _scrub(out["answer"], "answer")

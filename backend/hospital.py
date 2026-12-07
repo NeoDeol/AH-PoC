@@ -163,7 +163,9 @@ def find_hospitals(dept=None, region=None, num_rows=10):
             "addr": addr or "정보 없음",
             "tel": tel or "정보 없음",
             "lat": _to_float(item.findtext("wgs84Lat")),
-            "lon": _to_float(item.findtext("wgs84Lon"))
+            "lon": _to_float(item.findtext("wgs84Lon")),
+            # 기관 구분 코드 (A: 종합병원, B: 병원, C: 의원, D: 요양병원, E: 한방병원, N: 치과의원 등)
+            "kind": item.findtext("dutyDiv") or ""
         })
 
     return hospitals
