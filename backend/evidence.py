@@ -9,7 +9,11 @@ T2/T3(학술지 원저 vs 증례 보고)는 문서 단위 Gemini 판정 결과 �
 있으면 그걸 쓰고, 없으면 T2로 둔다. → load_case_labels(path)
 """
 import json
+import logging
 import os
+
+logger = logging.getLogger(__name__)
+CASE_LABELS_FILE = "case_labels.json"  # 데이터 폴더(AHPOC_DATA_DIR, Colab은 emb.npy와 같은 폴더)에 둔다
 
 TYPE_LABEL = {
     "T1": "체계적 문헌고찰",
@@ -100,17 +104,37 @@ def _doc_key(chunk):
     return _norm_key(f"{chunk.get('ds')}/{chunk.get('c_id')}")
 
 
+def _is_case(v):
+    """라벨 값: bool (예전 형식) 또는 {"case": bool, "by": "rule" | "llm" | "llm_failed"} (scripts/make_case_labels.py)"""
+    if isinstance(v, dict):
+        return bool(v.get("case"))
+    return bool(v)
+
+
+def default_case_labels_path():
+    """AHPOC_DATA_DIR/case_labels.json (환경변수가 없으면 None)"""
+    d = os.environ.get("AHPOC_DATA_DIR", "").strip()
+    return os.path.join(d, CASE_LABELS_FILE) if d else None
+
+
 def load_case_labels(path):
-    """Gemini 증례 판정 결과 로드 ({"ds/c_id": bool}). 파일이 없으면 학술지는 모두 T2.
-    한 문서의 조각 중 하나라도 증례면 증례로 본다."""
+    """증례 판정 결과 로드 ({"ds/c_id": bool | {"case", "by"}}). 파일이 없으면 학술지는 모두 T2 (경고 로그).
+    한 문서의 조각 중 하나라도 증례면 증례로 본다. 반환: 읽은 문서 수 (조각을 합친 뒤)."""
     global _case_labels
     _case_labels = {}
     if path and os.path.exists(path):
         with open(path, encoding="utf-8") as f:
             for k, v in json.load(f).items():
                 nk = _norm_key(k)
-                _case_labels[nk] = _case_labels.get(nk, False) or bool(v)
+                _case_labels[nk] = _case_labels.get(nk, False) or _is_case(v)
+    elif path:
+        logger.warning("증례 라벨 파일이 없습니다 (%s) → 학술지 근거는 모두 T2로 표시합니다", path)
     return len(_case_labels)
+
+
+def case_label_count():
+    """(읽은 문서 수, 그중 증례 수)"""
+    return len(_case_labels), sum(1 for v in _case_labels.values() if v)
 
 
 def evidence_type(chunk):
@@ -126,9 +150,20 @@ def evidence_label(chunk):
     return t, TYPE_LABEL[t]
 
 
+# 화면 표시 영역 (2026-12-12 기능 마무리 1번): 증례(T3)는 "개별 증례"로 따로 보여 주고 일반화 고지를 붙인다.
+#   "confirmed" = 확인된 근거 (T1, T2, T4, T5, T6, T7) / "case" = 개별 증례 (T3)
+CASE_TYPES = {"T3"}
+
+
+def evidence_group(t):
+    return "case" if t in CASE_TYPES else "confirmed"
+
+
 def attach_evidence(sources):
     """generate.answer()의 sources 각 항목에 유형을 붙인다 (제자리 수정 + 반환).
-    추가 필드: evidence_type ("T4"), evidence_label ("가이드라인")"""
+    추가 필드: evidence_type ("T4"), evidence_label ("가이드라인"), evidence_group ("confirmed" | "case")
+    근거 번호(num)는 그대로 둔다 (답변 본문의 [n]과 같은 번호)."""
     for s in sources or []:
         s["evidence_type"], s["evidence_label"] = evidence_label(s)
+        s["evidence_group"] = evidence_group(s["evidence_type"])
     return sources

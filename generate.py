@@ -35,11 +35,15 @@ AH-PoC  B. 생성 모듈
                C 역할이 이 청크로 evidence_type()을 계산하고 화면에 표시한다
 """
 
+import hashlib
 import json
 import os
 import random
 import re
+import threading
 import time
+
+import multilang
 
 # ---------------------------------------------------------------------------
 # 설정
@@ -87,6 +91,26 @@ SYS_RAG = f"""당신은 일반인에게 의학 정보를 설명하는 도우미�
 # 응급 의심 질문(answer(emergency=True))일 때만 SYS_RAG 뒤에 붙는 규칙
 SYS_EMERGENCY_RULE = """
 10. 사용자의 증상은 응급일 수 있습니다. "경과를 지켜보세요", "지켜봐도 됩니다", "집에서 쉬세요"처럼 대기·관찰을 권하는 표현과 응급이 아니라는 단정은 쓰지 않고, 즉시 119 또는 응급실 이용을 권합니다."""
+
+# 다국어(2026-12-12): 질문 언어가 한국어가 아닐 때만 SYS_RAG(+응급 규칙) 뒤에 붙는다. 한국어 질문의 프롬프트는 바뀌지 않는다.
+#   - 7번 규칙(한국어로 풀어 설명)보다 우선해 사용자 언어로 답하게 한다.
+#   - 수치·약물명·병명은 자료 원문 표기(한국어 또는 영어)를 괄호로 함께 적는다 (계획서 다국어 요구사항).
+#   - 근거 부족 보류 문구는 언어와 관계없이 한국어 INSUFFICIENT 그대로 내게 한다 (is_insufficient()가 이 문구로 보류를 판정).
+SYS_LANG_RULE = """
+[답변 언어] 이 규칙은 위 7번 규칙보다 우선합니다.
+- 답변은 {lang_name}로 씁니다. 한국어·영어 자료도 {lang_name}로 풀어서 설명합니다.
+- 의학 용어는 {lang_name}의 표준 의학 용어로 씁니다. 약물은 상품명이 아니라 성분명으로 씁니다.
+- 옮기면서 자료에 없는 뜻을 더하거나 자료의 뜻을 빼지 않습니다.
+- 원문 표기 병기는 약물명, 수치(검사 수치·용량·비율·기간 등), 병명에만 합니다: {lang_name}로 쓰고 자료 원문의 표기를 괄호 안에 함께 적습니다.
+  예: 二甲双胍 (메트포르민 / metformin), HbA1c 6.5% 이상 (≥6.5%)
+- 증상명·부작용명(예: 설사, 구토, 두통, 가려움증)과 그 밖의 일반 용어는 {lang_name}로만 쓰고 괄호를 붙이지 않습니다.
+  잘못된 예: nausea (오심), 腹泻 (diarrhoea). 올바른 예: nausea, 腹泻
+  같은 약물명·병명을 다시 쓸 때는 괄호를 붙이지 않습니다. 괄호 병기는 답변 전체에서 5개 이하로 합니다.
+- 자료 번호 [1], [2] 표기는 그대로 씁니다.
+- 자료로 답할 수 있는 내용이 전혀 없을 때는 언어와 관계없이 다른 말 없이 정확히 "{insufficient}"라고만 답합니다 (번역하지 않습니다)."""
+
+# 다국어 라우터: smalltalk 답(reply)만 사용자 언어로. query(검색·진료과 추천용 재작성)는 기존처럼 한국어로 둔다
+SYS_ROUTE_LANG = "\n\n추가 규칙: 사용자의 언어는 {lang_name}입니다. smalltalk 의 reply 는 {lang_name}로 씁니다."
 
 SYS_LLM = """당신은 일반인에게 의학 정보를 설명하는 도우미입니다.
 진단을 내리거나 약 용량을 처방하지 않고, 필요하면 진료를 권합니다.
@@ -365,11 +389,50 @@ def parse_expansion(raw, question):
     return queries
 
 
+# 검색어 확장 결과 캐시 (다국어 2026-12-12: 확장이 곧 질의 번역(→ ko/en)이므로 같은 질문의 반복 호출을 줄인다)
+#   - 기본 0(끔): 평가 스크립트·테스트는 기존과 같다. 서버는 backend.app.init()이 HISTORY_TTL(30분)로 켠다.
+#   - 메모리에만 두고, 키는 질문의 SHA-256, 값은 확장 검색어(ko/en)뿐이다 (질문 원문은 저장하지 않는다).
+#     확장 검색어도 질문에서 나온 것이므로 보관 기간은 대화 기억(HISTORY_TTL)을 넘기지 않는다.
+#   - 성공한 확장(검색어 또는 NONE)만 저장한다. 실패(원 질문만)는 저장하지 않아 다음 호출에서 다시 시도한다.
+EXPAND_CACHE_TTL = 0  # 초
+EXPAND_CACHE_MAX = 256
+_expand_cache = {}  # sha256 → (저장 시각, [ko, en] 또는 [] (NONE))
+_expand_lock = threading.Lock()
+
+
+def _cache_key(question):
+    return hashlib.sha256(question.encode("utf-8")).hexdigest()
+
+
+def _cache_get(question):
+    if EXPAND_CACHE_TTL <= 0:
+        return None
+    now = time.monotonic()
+    with _expand_lock:
+        for k in [k for k, (t, _) in _expand_cache.items() if now - t > EXPAND_CACHE_TTL]:
+            del _expand_cache[k]
+        hit = _expand_cache.get(_cache_key(question))
+    return None if hit is None else list(hit[1])
+
+
+def _cache_put(question, queries):
+    if EXPAND_CACHE_TTL <= 0:
+        return
+    with _expand_lock:
+        _expand_cache[_cache_key(question)] = (time.monotonic(), [q for q in queries if q != question])
+        while len(_expand_cache) > EXPAND_CACHE_MAX:
+            del _expand_cache[min(_expand_cache, key=lambda k: _expand_cache[k][0])]
+
+
 def expand_query(question):
     """→ [원 질문, ko, en] (중복·빈 값·거부 문구 제외)
        []          : 문헌으로 답할 수 없는 질문 (확장 프롬프트가 NONE) → answer()가 "not_answerable"로 보류
        [원 질문]    : 확장 실패 (한도 초과·형식 오류 등) → 원 질문으로만 검색 (답변은 계속 진행)
+    질문이 영어·중국어·일본어여도 확장 결과는 ko/en 검색어다 (= 질의 번역). 실패하면 원 질문으로 계속한다.
     """
+    cached = _cache_get(question)
+    if cached is not None:
+        return [question] + cached if cached else []
     try:
         raw = _call(question, SYS_QUERY, retries=1)  # JSON 출력 모드 해제 (NONE 한 단어를 낼 수 있게)
     except Exception as e:
@@ -381,10 +444,26 @@ def expand_query(question):
         return [question]
     if not queries:
         _log("검색어 확장 NONE → 문헌으로 답할 수 없는 질문")
+    _cache_put(question, queries)
     return queries
 
 
-def _retrieve(question, k=K):
+# 원 질문이 BM25 토크나이저가 다루지 않는 언어(중국어·일본어)이면 BM25를 생략하고 dense(BGE-M3 교차 언어)로만 검색한다.
+# (tokenizer.py는 라틴·한글 구간만 토큰으로 만든다 → 중국어·일본어 질문의 BM25는 "COVID-19" 같은 라틴 조각 몇 개만으로
+#  검색하게 되어 RRF에 잡음만 더한다.) 확장 검색어(ko/en)는 기존처럼 hybrid로 검색한다.
+DENSE_ONLY_NON_BM25 = True
+
+
+def _search_one(q, k, dense_only):
+    if dense_only:
+        try:
+            return _search_fn(q, k=k, mode="dense")
+        except TypeError:  # mode 인자를 받지 않는 검색 함수(가짜 검색·테스트용)
+            pass
+    return _search_fn(q, k=k)
+
+
+def _retrieve(question, k=K, lang=None):
     """→ (청크 k개, 합친 상위 k개의 최고 코사인, 사용한 검색어들)
 
     순서: 확장 → 검색 → (answer()에서) 보류 판정.
@@ -398,9 +477,11 @@ def _retrieve(question, k=K):
     queries = expand_query(question) if EXPAND_QUERY else [question]
     if not queries:  # NONE
         return [], 0.0, []
+    qlang = lang or multilang.detect(question).lang  # lang: 검색할 질문 문장의 언어 (보통 생략 → 감지)
+    dense_orig = DENSE_ONLY_NON_BM25 and qlang not in multilang.BM25_LANGS
     merged = {}
     for q in queries:
-        for c in _search_fn(q, k=k):
+        for c in _search_one(q, k, dense_orig and q == question):
             key = c.get("id", c["c_id"])
             if key not in merged or c["score"] > merged[key]["score"]:
                 merged[key] = dict(c, query=q)
@@ -425,8 +506,9 @@ def _format_history(history, max_chars=500):
     return "\n".join(lines)
 
 
-def route(message, history=None):
+def route(message, history=None, lang=None):
     """사용자 입력을 분류하고, 후속 질문이면 독립된 질문으로 다시 쓴다.
+    lang: 사용자 언어 (None·"ko"면 기존과 같다). 다른 언어면 smalltalk 답과 고정 문구를 그 언어로 낸다.
 
     history: 최근 대화 [{"role": "user"|"assistant", "content": "..."}] (오래된 것 → 최근 순)
     → {"intent", "query", "reply"} (+ 분류에 실패했으면 "fallback": True)
@@ -442,8 +524,11 @@ def route(message, history=None):
     fallback = {"intent": "medical", "query": message, "reply": "", "fallback": True}
     hist = _format_history(history)
     prompt = f"[이전 대화]\n{hist or '(없음)'}\n\n[현재 입력]\n{message}"
+    lang = multilang.normalize(lang) or multilang.DEFAULT
+    system = SYS_ROUTE if lang == multilang.DEFAULT else SYS_ROUTE + SYS_ROUTE_LANG.format(
+        lang_name=multilang.prompt_name(lang))
     try:
-        raw = _call(prompt, SYS_ROUTE, retries=2, json_mode=True)
+        raw = _call(prompt, system, retries=2, json_mode=True)
         d = json.loads(raw[raw.find("{") : raw.rfind("}") + 1])
     except Exception as e:
         _log(f"의도 분류 실패 → 의학 질문으로 처리 ({_err_label(e)})")
@@ -463,9 +548,9 @@ def route(message, history=None):
     elif intent == "followup":
         query = query or message
     elif intent == "smalltalk":
-        query, reply = "", reply or MSG_SMALLTALK
+        query, reply = "", reply or (MSG_SMALLTALK if lang == multilang.DEFAULT else multilang.msg("route.smalltalk", lang))
     else:  # off_topic: 문구는 고정 (모델이 무관한 질문에 답해 버리지 않도록)
-        query, reply = "", MSG_OFF_TOPIC
+        query, reply = "", (MSG_OFF_TOPIC if lang == multilang.DEFAULT else multilang.msg("route.off_topic", lang))
     return {"intent": intent, "query": query, "reply": reply}
 
 
@@ -477,12 +562,39 @@ def is_insufficient(text):
     고정 문구가 있고 인용 번호가 하나도 없을 때만 보류로 본다
     (일부만 답하고 나머지를 "확인할 수 없습니다"라고 밝힌 답변은 보류가 아니다)."""
     text = text or ""
-    return INSUFFICIENT.rstrip(".") in text and not re.search(r"\[\d", text)
+    if re.search(r"\[\d", text):
+        return False
+    if INSUFFICIENT.rstrip(".") in text:
+        return True
+    # 다국어 답변에서 모델이 보류 문구를 번역해 버린 경우 (프롬프트는 한국어 문구 그대로 내라고 지시한다).
+    # 인용 번호가 없고 문장 전체가 이 문구 하나일 때만 보류로 본다.
+    t = text.strip().strip("\"'「」“”").rstrip(".。!！ ").lower()
+    return t in _INSUFFICIENT_I18N
 
 
-def _abstain(reason, sources=None, top=None, queries=None, detail=""):
+# 보류 문구가 번역돼 나온 경우의 대응 (소문자, 끝 마침표 없이). 한국어 문구 판정과 같은 역할의 안전망
+_INSUFFICIENT_I18N = {
+    "this cannot be confirmed from the provided materials",
+    "this cannot be confirmed from the provided material",
+    "it cannot be confirmed from the provided materials",
+    "this could not be confirmed from the provided materials",
+    "the provided materials do not contain this information",
+    "无法从所提供的资料中确认",
+    "无法从提供的资料中确认",
+    "提供的资料中无法确认",
+    "提供された資料からは確認できません",
+    "提供された資料では確認できません",
+}
+
+
+def _abstain(reason, sources=None, top=None, queries=None, detail="", lang=None):
+    lang = multilang.normalize(lang) or multilang.DEFAULT
+    if lang == multilang.DEFAULT:
+        msg = MSG_NOT_ANSWERABLE if reason == "not_answerable" else MSG_NO_EVIDENCE
+    else:
+        msg = multilang.msg("answer.not_answerable" if reason == "not_answerable" else "answer.no_evidence", lang)
     return {
-        "answer": MSG_NOT_ANSWERABLE if reason == "not_answerable" else MSG_NO_EVIDENCE,
+        "answer": msg,
         "sources": sources or [],
         "insufficient": True,
         "reason": reason,
@@ -492,13 +604,18 @@ def _abstain(reason, sources=None, top=None, queries=None, detail=""):
     }
 
 
-def answer(question, mode="rag", k=K, emergency=False):
+def answer(question, mode="rag", k=K, emergency=False, lang=None):
     """mode: "rag" | "llm" → {"answer", "sources", "insufficient", "reason", "top_score", "queries"}
     reason   : None | "not_answerable" | "low_score" | "no_evidence" (모듈 docstring 참고)
     top_score: 확장 검색어까지 합친 상위 k개 중 최고 코사인 (llm 모드·NONE은 None). MIN_SCORE 보정용
-    queries  : 실제 검색에 쓴 검색어 (EXPAND_QUERY가 켜져 있으면 원 질문 + 한국어 + 영어)"""
+    queries  : 실제 검색에 쓴 검색어 (EXPAND_QUERY가 켜져 있으면 원 질문 + 한국어 + 영어)
+    lang     : 답변 언어 (None·"ko"면 기존과 같다). 다른 언어면 답변·보류 문구를 그 언어로 낸다.
+               검색은 언어와 관계없이 같다 (확장 검색어 ko/en + 원 질문. 원 질문이 중국어·일본어면 dense만)."""
     if _client is None:
         raise RuntimeError("먼저 generate.setup()을 실행하세요")
+    lang = multilang.normalize(lang) or multilang.DEFAULT
+    lang_rule = "" if lang == multilang.DEFAULT else SYS_LANG_RULE.format(
+        lang_name=multilang.prompt_name(lang), insufficient=INSUFFICIENT)
 
     if mode == "llm":
         return {
@@ -511,23 +628,25 @@ def answer(question, mode="rag", k=K, emergency=False):
         }
 
     # ① 확장 → 검색
+    # 검색 방식(원 질문 dense 전용 여부)은 답변 언어가 아니라 검색할 질문 문장의 언어로 정한다
+    # (후속 질문은 라우터가 한국어로 다시 쓰므로, 중국어 사용자라도 검색 질문은 한국어일 수 있다)
     chunks, top, queries = _retrieve(question, k)
     if not queries:  # 확장 NONE: 진료비·예약·보험 등 문헌으로 답할 수 없는 질문
-        return _abstain("not_answerable", detail="expansion NONE")
+        return _abstain("not_answerable", detail="expansion NONE", lang=lang)
 
     sources = [dict(c, num=n, cited=False) for n, c in enumerate(chunks, 1)]
 
-    # ② 하드 보류: 점수가 아주 낮을 때만
+    # ② 하드 보류: 점수가 아주 낮을 때만 (MIN_SCORE는 언어와 관계없이 같다)
     if top < MIN_SCORE:
         return _abstain(
-            "low_score", sources, top, queries, f"max score {top:.3f} < {MIN_SCORE}"
+            "low_score", sources, top, queries, f"max score {top:.3f} < {MIN_SCORE}", lang=lang
         )
 
     # ③ 답변 (근거 부족이면 Gemini가 INSUFFICIENT로 보류 — SYS_RAG 규칙 3. 추가 호출 없음)
     prompt = f"[자료]\n{_format_chunks(chunks)}\n\n[질문]\n{question}"
-    text = _call(prompt, SYS_RAG + (SYS_EMERGENCY_RULE if emergency else ""))
+    text = _call(prompt, SYS_RAG + (SYS_EMERGENCY_RULE if emergency else "") + lang_rule)
     if is_insufficient(text):
-        return _abstain("no_evidence", sources, top, queries, "gemini insufficient")
+        return _abstain("no_evidence", sources, top, queries, "gemini insufficient", lang=lang)
 
     # [1], [2, 3], [2,3,4] 형식 모두 인식
     cited = {

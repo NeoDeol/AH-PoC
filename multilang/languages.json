@@ -1,0 +1,10 @@
+{
+  "_comment": "지원 언어 설정 (백엔드·프론트 공용, 한 곳에서 관리). 언어를 추가할 때: 이 목록 + multilang/messages.json + backend/emergency_i18n.py(응급 키워드) + frontend/src/i18n/<code>.json. tests/test_multilang.py 가 서로 맞는지 확인한다.",
+  "default": "ko",
+  "languages": [
+    {"code": "ko", "native": "한국어", "prompt_name": "한국어", "doc_source": true, "bm25": true},
+    {"code": "en", "native": "English", "prompt_name": "영어(English)", "doc_source": true, "bm25": true},
+    {"code": "zh", "native": "简体中文", "prompt_name": "중국어 간체(简体中文)", "doc_source": false, "bm25": false},
+    {"code": "ja", "native": "日本語", "prompt_name": "일본어(日本語)", "doc_source": false, "bm25": false}
+  ]
+}

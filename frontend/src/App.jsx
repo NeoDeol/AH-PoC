@@ -12,8 +12,17 @@ import {
   canOfferHospitals,
   splitNotices,
   shouldShowAnswer,
+  startsMentalSupport,
+  withoutPinned,
+  splitSourceGroups,
+  REGION_LIST,
+  regionName,
+  sigunguList,
+  regionReady,
+  regionDisplay,
 } from './chatHelper';
 import { smallTalkReply } from './smallTalk';
+import { t, LANGUAGES, initialLang, saveLang, normalizeLang } from './i18n/index.js';
 
 const USE_MOCK = import.meta.env.VITE_USE_MOCK === 'true';
 
@@ -23,8 +32,7 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
 // 병원 검색은 목업 모드에서도 실제 백엔드(/api/hospitals)를 쓴다.
 const CHAT_URL = USE_MOCK ? '/mock-api/chat' : `${API_BASE_URL}/api/chat`;
 const HOSPITALS_URL = `${API_BASE_URL}/api/hospitals`;
-const MOCK_NOTICE =
-  '\n\n_(답변·참고 근거·추천 진료과는 Gemini가 생성한 예시 데이터이며 실제 검색 결과가 아닙니다.)_';
+// 목업 안내 문구는 i18n 리소스 app.mockNotice
 
 // 대화 구분용 ID. 보내지 않으면 서버가 IP로 사용자를 구분해서
 // 같은 와이파이 사용자끼리 대화 기록·위기 판정(E1-정신 30분 표시)이 섞인다.
@@ -52,44 +60,45 @@ const getSessionId = () => {
   }
 };
 
-// 위치를 못 받은 이유별 안내 문구
-const LOCATION_ERRORS = {
-  insecure: '위치 정보는 localhost 또는 HTTPS 주소에서만 사용할 수 있습니다.',
-  unsupported: '이 브라우저는 위치 정보를 지원하지 않습니다.',
-  1: '위치 권한이 차단되어 있습니다. 주소창 왼쪽 아이콘(사이트 설정)에서 위치 권한을 "허용"으로 바꾼 뒤 다시 시도해 주세요.',
-  2: '현재 위치를 확인할 수 없습니다. 컴퓨터의 위치 서비스가 꺼져 있다면 켜 주세요. (macOS: 시스템 설정 → 개인정보 보호 및 보안 → 위치 서비스 → 브라우저 허용)',
-  3: '위치 확인 시간이 초과되었습니다. 다시 시도해 주세요.',
-};
+// 위치를 못 받은 이유별 안내 문구: i18n 리소스 location.insecure / unsupported / 1 / 2 / 3
+const LOCATION_ERROR_KEYS = new Set(['insecure', 'unsupported', '1', '2', '3']);
+const locationError = (reason, lang, fallback) =>
+  LOCATION_ERROR_KEYS.has(String(reason)) ? t(`location.${reason}`, lang) : fallback;
 
 // 브라우저에서 현재 위치를 받아온다.
 // 성공: { lat, lon } / 실패: { error: 안내 문구 }
 // (localhost 또는 HTTPS 환경에서만 동작)
-const getUserLocation = () =>
+const getUserLocation = (lang) =>
   new Promise((resolve) => {
-    if (!window.isSecureContext) return resolve({ error: LOCATION_ERRORS.insecure });
-    if (!navigator.geolocation) return resolve({ error: LOCATION_ERRORS.unsupported });
+    if (!window.isSecureContext) return resolve({ error: locationError('insecure', lang) });
+    if (!navigator.geolocation) return resolve({ error: locationError('unsupported', lang) });
 
     navigator.geolocation.getCurrentPosition(
       (pos) => resolve({ lat: pos.coords.latitude, lon: pos.coords.longitude }),
       (err) => {
         console.warn('위치 정보 오류:', err.code, err.message);
-        resolve({ error: LOCATION_ERRORS[err.code] || err.message });
+        resolve({ error: locationError(err.code, lang, err.message) });
       },
       { timeout: 10000, maximumAge: 5 * 60 * 1000 } // 5분 이내 위치는 재사용
     );
   });
 
 function App() {
-  // 상태 관리
+  // 화면 언어: 저장해 둔 선택 → 브라우저 언어 → 한국어
+  const [lang, setLang] = useState(() => initialLang());
+
+  // 상태 관리 (첫 인사는 언어를 바꾸면 따라 바뀌도록 문구 키로 둔다)
   const [messages, setMessages] = useState([
     {
       id: 1,
       sender: 'bot',
-      text: '안녕하세요! AH-PoC입니다. 아프신 곳에 대해 물어봐 주세요 .',
+      textKey: 'app.greeting',
     },
   ]);
   const [inputText, setInputText] = useState('');
   const [isTyping, setIsTyping] = useState(false);
+  // 위기(E1_MENTAL) 판정 이후 이 화면을 연 동안 상담 번호를 작은 고정 안내로 남긴다 (메모리에만)
+  const [mentalPinned, setMentalPinned] = useState(false);
 
   // 설정 패널 상태
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -110,6 +119,12 @@ function App() {
   useEffect(() => {
     scrollToBottom();
   }, [messages, isTyping]);
+
+  // 화면 언어: <html lang> (CJK 글꼴 선택·스크린리더 발음) + 저장
+  useEffect(() => {
+    document.documentElement.lang = lang;
+    saveLang(lang);
+  }, [lang]);
 
   // 다크모드 적용 (body 클래스 제어)
   useEffect(() => {
@@ -136,7 +151,7 @@ function App() {
     setInputText('');
 
     // 인사·잡담이면 백엔드(검색·진료과 추천)를 거치지 않고 바로 답한다
-    const smallTalk = smallTalkReply(trimmed);
+    const smallTalk = smallTalkReply(trimmed, lang);
     if (smallTalk) {
       addBotMessage(smallTalk);
       return;
@@ -150,7 +165,8 @@ function App() {
       const response = await fetch(CHAT_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: trimmed, session_id: getSessionId() }),
+        // lang: 화면 언어. 답변 언어는 서버가 메시지에서 감지하고, 애매할 때(한자만 있는 짧은 질문 등) 이 값을 쓴다
+        body: JSON.stringify({ message: trimmed, session_id: getSessionId(), lang }),
       });
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`);
@@ -160,9 +176,14 @@ function App() {
       const insufficient = Boolean(data.insufficient);
       // 목업 모드: 답변·근거·진료과 모두 Gemini가 만든 예시라는 안내를 붙인다
       const deptText =
-        formatDeptRecommendation(data.hospital) + (USE_MOCK ? MOCK_NOTICE : '');
+        formatDeptRecommendation(data.hospital, lang) + (USE_MOCK ? t('app.mockNotice', lang) : '');
       // 응급 안내는 본문과 따로 그린다 (E1·E1_MENTAL·E2는 앞, MENTAL_INFO는 뒤)
-      const { before: noticesBefore, after: noticesAfter } = splitNotices(data.emergency);
+      const { before: noticesBefore, after: noticesAfterAll } = splitNotices(data.emergency);
+      // 위기 판정 이후에는 상담 번호를 입력창 위 고정 안내로 보여 주고, 말풍선의 같은 안내는 뺀다.
+      // 큰 안내(E1·E2·E1_MENTAL)는 그 턴의 말풍선에만 나오고 다음 턴에는 서버가 다시 보내지 않으면 나오지 않는다.
+      const pinned = mentalPinned || startsMentalSupport(data.emergency);
+      if (pinned && !mentalPinned) setMentalPinned(true);
+      const noticesAfter = withoutPinned(noticesAfterAll, pinned);
       // 응급 턴에서 answer가 비었거나 insufficient이면 본문을 숨긴다
       const showAnswer = shouldShowAnswer(data.answer, insufficient, data.emergency);
       // 말풍선 순서: 답변 → 참고 근거(번호 버튼) → 진료과 안내
@@ -176,10 +197,12 @@ function App() {
           id: Date.now() + 1,
           sender: 'bot',
           text: botText,
+          // 답변·안내 문구의 언어 (서버가 한국어일 때는 lang을 보내지 않는다)
+          contentLang: normalizeLang(data.lang) || 'ko',
           tailText,
           noticesBefore,
           noticesAfter,
-          sources: showAnswer ? citedSourceList(insufficient, data.sources) : [],
+          sources: showAnswer ? citedSourceList(insufficient, data.sources, lang) : [],
           openSource: null, // 펼친 근거 번호 (없으면 null)
           // 진료과가 정해졌거나 응급이면 병원 검색 버튼을 붙인다
           hospitalOffer: canOfferHospitals(data.hospital) ? data.hospital : null,
@@ -193,7 +216,7 @@ function App() {
         {
           id: Date.now() + 1,
           sender: 'bot',
-          text: `응답을 불러오는 중 오류가 발생했습니다 (${error.message}).`,
+          text: t('app.errorChat', lang, { error: error.message }),
         },
       ]);
     } finally {
@@ -228,9 +251,9 @@ function App() {
 
     const answerText = accepted
       ? dept.needs_emergency
-        ? '가까운 응급실 찾아줘'
-        : '근처 병원 찾아줘'
-      : '괜찮아요';
+        ? t('user.findEmergency', lang)
+        : t('user.findHospital', lang)
+      : t('user.decline', lang);
 
     setMessages((prev) => [
       ...prev,
@@ -238,7 +261,7 @@ function App() {
     ]);
 
     if (!accepted) {
-      addBotMessage('알겠습니다. 증상이 심해지면 언제든 다시 물어봐 주세요.');
+      addBotMessage(t('bot.declined', lang));
       return;
     }
 
@@ -247,17 +270,20 @@ function App() {
     try {
       // 이 시점에 처음으로 위치 허용 팝업이 뜬다
       if (!locationRef.current) {
-        const location = await getUserLocation();
+        const location = await getUserLocation(lang);
 
         if (location.error) {
-          addBotMessage(
-            `근처 병원을 찾지 못했습니다. ${location.error}` +
-              (dept.needs_emergency ? '\n\n위급하면 **119**에 연락하세요.' : '')
-          );
-          // 실패한 경우 버튼을 다시 보여줘서 설정 변경 후 재시도할 수 있게 한다
-          setMessages((prev) =>
-            prev.map((m) => (m.id === msgId ? { ...m, offerAnswered: false } : m))
-          );
+          // 오류 안내 대신 지역 선택(시·도 → 시·군·구)을 보여 준다. 고른 지역은 이 화면 상태에만 두고 저장하지 않는다.
+          // 위치 권한을 바꾼 뒤 다시 시도할 수 있도록 원래 버튼도 다시 보여 준다.
+          setMessages((prev) => [
+            ...prev.map((m) => (m.id === msgId ? { ...m, offerAnswered: false } : m)),
+            {
+              id: Date.now() + Math.random(),
+              sender: 'bot',
+              text: t('region.prompt', lang) + (dept.needs_emergency ? t('hospital.call119', lang) : ''),
+              regionPick: { dept, sido: '', sigungu: '', done: false },
+            },
+          ]);
           return;
         }
 
@@ -265,38 +291,76 @@ function App() {
         locationRef.current = location;
       }
 
-      const response = await fetch(HOSPITALS_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...dept,
-          lat: locationRef.current.lat,
-          lon: locationRef.current.lon,
-        }),
-      });
-      if (!response.ok) {
-        // 백엔드가 보낸 안내 문구(detail)가 있으면 그것을 보여준다 (422는 detail이 배열이라 제외)
-        let detail = null;
-        try {
-          const body = await response.json();
-          if (typeof body?.detail === 'string') detail = body.detail;
-        } catch {
-          // JSON이 아닌 응답이면 기본 문구 사용
-        }
-        const err = new Error(`HTTP ${response.status}`);
-        err.userMessage = detail;
-        throw err;
-      }
-      const result = await response.json();
-
-      addBotMessage(formatHospitals(result));
+      await fetchHospitals(dept, { lat: locationRef.current.lat, lon: locationRef.current.lon });
     } catch (error) {
       console.error('Error:', error);
       addBotMessage(
-        (error.userMessage ||
-          `병원 정보를 불러오는 중 오류가 발생했습니다 (${error.message}).`) +
-          (dept.needs_emergency ? '\n\n위급하면 **119**에 연락하세요.' : '')
+        (error.userMessage || t('hospital.errorLoad', lang, { error: error.message })) +
+          (dept.needs_emergency ? t('hospital.call119', lang) : '')
       );
+    } finally {
+      setIsTyping(false);
+    }
+  };
+
+  // 병원 검색 API 호출 → 결과 말풍선. where: { lat, lon } 또는 { region: { sido, sigungu } }
+  const fetchHospitals = async (dept, where) => {
+    const response = await fetch(HOSPITALS_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...dept,
+        ...where,
+        lang, // 안내 문구(message) 언어. 진료과(department)는 한국어 코드값 그대로 보낸다
+      }),
+    });
+    if (!response.ok) {
+      // 백엔드가 보낸 안내 문구(detail)가 있으면 그것을 보여준다 (422는 detail이 배열이라 제외)
+      let detail = null;
+      try {
+        const body = await response.json();
+        if (typeof body?.detail === 'string') detail = body.detail;
+      } catch {
+        // JSON이 아닌 응답이면 기본 문구 사용
+      }
+      const err = new Error(`HTTP ${response.status}`);
+      err.userMessage = detail;
+      throw err;
+    }
+    const result = await response.json();
+
+    addBotMessage(formatHospitals(result, lang));
+  };
+
+  // 지역 선택 상자 값 변경 (시·도를 바꾸면 시·군·구는 비운다)
+  const updateRegionPick = (msgId, patch) => {
+    setMessages((prev) =>
+      prev.map((m) => (m.id === msgId && m.regionPick ? { ...m, regionPick: { ...m.regionPick, ...patch } } : m))
+    );
+  };
+
+  // "이 지역에서 찾기": 좌표 없이 지역으로 검색한다
+  const handleRegionSearch = async (msgId) => {
+    if (isTyping) return;
+    const pick = messages.find((m) => m.id === msgId)?.regionPick;
+    if (!pick || !regionReady(pick.sido, pick.sigungu)) return;
+    const region = { sido: pick.sido, sigungu: sigunguList(pick.sido).length ? pick.sigungu : '' };
+
+    updateRegionPick(msgId, { done: true });
+    setMessages((prev) => [
+      ...prev,
+      { id: Date.now(), sender: 'user', text: t('region.userPicked', lang, { region: regionDisplay(region, lang) }) },
+    ]);
+    setIsTyping(true);
+    try {
+      await fetchHospitals(pick.dept, { region });
+    } catch (error) {
+      console.error('Error:', error);
+      addBotMessage(
+        (error.userMessage || t('hospital.errorLoad', lang, { error: error.message })) +
+          (pick.dept.needs_emergency ? t('hospital.call119', lang) : '')
+      );
+      updateRegionPick(msgId, { done: false }); // 다시 시도할 수 있게
     } finally {
       setIsTyping(false);
     }
@@ -320,27 +384,50 @@ function App() {
 
   // 참고 근거: 번호 버튼만 보여주고, 누른 번호의 제목·출처·전문을 아래에 펼친다.
   // 전문은 마크다운이 아닌 일반 텍스트로 그린다 (원문 줄바꿈 유지).
+  // 확인된 근거(T1·T2·T4~T7)와 개별 증례(T3)를 두 영역으로 나눠 보여 준다. 번호는 답변 본문의 [n] 그대로.
+  // 증례가 없으면 증례 영역을 그리지 않는다 (확인된 근거만 있으면 예전 모양 그대로 제목 아래 버튼만).
+  const renderSourceButtons = (msg, items) => (
+    <div className="source-buttons">
+      {items.map((s) => (
+        <button
+          key={s.num}
+          type="button"
+          className={`source-btn ${s.group === 'case' ? 'source-btn-case' : ''} ${msg.openSource === s.num ? 'active' : ''}`}
+          onClick={() => toggleSource(msg.id, s.num)}
+          aria-expanded={msg.openSource === s.num}
+          title={`${s.label} (${s.src})`}
+        >
+          [{s.num}]
+        </button>
+      ))}
+    </div>
+  );
+
   const renderSources = (msg) => {
     const list = msg.sources || [];
     if (list.length === 0) return null;
     const open = list.find((s) => s.num === msg.openSource);
+    const { confirmed, cases } = splitSourceGroups(list);
     return (
       <div className="sources">
-        <div className="sources-title">참고 근거</div>
-        <div className="source-buttons">
-          {list.map((s) => (
-            <button
-              key={s.num}
-              type="button"
-              className={`source-btn ${msg.openSource === s.num ? 'active' : ''}`}
-              onClick={() => toggleSource(msg.id, s.num)}
-              aria-expanded={msg.openSource === s.num}
-              title={`${s.label} (${s.src})`}
-            >
-              [{s.num}]
-            </button>
-          ))}
-        </div>
+        <div className="sources-title">{t('sources.title', lang)}</div>
+        {cases.length === 0 ? (
+          renderSourceButtons(msg, confirmed)
+        ) : (
+          <>
+            {confirmed.length > 0 && (
+              <div className="source-group source-group-confirmed">
+                <div className="source-group-title">{t('sources.confirmedTitle', lang)}</div>
+                {renderSourceButtons(msg, confirmed)}
+              </div>
+            )}
+            <div className="source-group source-group-case">
+              <div className="source-group-title">{t('sources.caseTitle', lang)}</div>
+              {renderSourceButtons(msg, cases)}
+              <p className="source-case-notice" role="note">{t('sources.caseNotice', lang)}</p>
+            </div>
+          </>
+        )}
         {open && (
           <div className="source-detail">
             <div className="source-head">
@@ -349,12 +436,15 @@ function App() {
               </strong>{' '}
               <span className="source-src">({open.src})</span>
             </div>
-            <div className="source-text">{open.text || '본문이 없습니다.'}</div>
+            <div className="source-text">{open.text || t('sources.noText', lang)}</div>
           </div>
         )}
       </div>
     );
   };
+
+  // 말풍선 본문: 문구 키(textKey)로 둔 메시지(첫 인사)는 현재 화면 언어로 그린다
+  const msgText = (msg) => (msg.textKey ? t(msg.textKey, lang) : msg.text);
 
   // 응급 안내 말풍선들. 문구는 서버의 text를 그대로 marked로 그린다.
   // 등급별 색은 notice-E1 / notice-E1_MENTAL / notice-E2 / notice-MENTAL_INFO 클래스로 구분한다.
@@ -374,7 +464,7 @@ function App() {
       <div className="chat-header">
         <img
           src={ahPocLogo}
-          alt="Ahpoc_logo"
+          alt={t('app.logoAlt', lang)}
           className="ahpoc_logo"
         />
 
@@ -385,11 +475,11 @@ function App() {
           <button
             className="settings-btn"
             onClick={() => setIsSettingsOpen((prev) => !prev)}
-            aria-label="설정 열기"
+            aria-label={t('settings.open', lang)}
           >
             <img
               src={settingsLogo}
-              alt="설정"
+              alt={t('settings.alt', lang)}
               className="settings-logo"
             />
           </button>
@@ -399,13 +489,13 @@ function App() {
               <button
                 className="close-btn"
                 onClick={() => setIsSettingsOpen(false)}
-                aria-label="설정 닫기"
+                aria-label={t('settings.close', lang)}
               >
                 ✖
               </button>
 
               <div className="darkmode-setting">
-                <span>다크모드</span>
+                <span>{t('settings.darkMode', lang)}</span>
                 <label className="switch">
                   <input
                     type="checkbox"
@@ -418,7 +508,7 @@ function App() {
 
               <div className="font-size-setting">
                 <label htmlFor="font-size-slider">
-                  글자 크기 ({fontSize}px)
+                  {t('settings.fontSize', lang, { size: fontSize })}
                 </label>
                 <input
                   type="range"
@@ -429,6 +519,21 @@ function App() {
                   onChange={(e) => setFontSize(Number(e.target.value))}
                   style={{ '--fill': `${fillPercent}%` }}
                 />
+              </div>
+
+              <div className="language-setting">
+                <label htmlFor="language-select">{t('settings.language', lang)}</label>
+                <select
+                  id="language-select"
+                  value={lang}
+                  onChange={(e) => setLang(normalizeLang(e.target.value) || 'ko')}
+                >
+                  {LANGUAGES.map((l) => (
+                    <option key={l.code} value={l.code} lang={l.code}>
+                      {l.native}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
           )}
@@ -451,17 +556,18 @@ function App() {
               <>
                 <img
                   src={botProfile}
-                  alt="챗봇 프로필"
+                  alt={t('app.botAlt', lang)}
                   className="bot-profile"
                 />
                 <div className="bot-content">
                   {renderNotices(msg.noticesBefore)}
-                  {((msg.text || '').trim() || (msg.tailText || '').trim()) && (
+                  {((msgText(msg) || '').trim() || (msg.tailText || '').trim()) && (
                     <div className="message bot-message">
-                      {(msg.text || '').trim() && (
+                      {(msgText(msg) || '').trim() && (
                         <div
                           className="markdown"
-                          dangerouslySetInnerHTML={renderMarkdown(msg.text)}
+                          lang={msg.contentLang}
+                          dangerouslySetInnerHTML={renderMarkdown(msgText(msg))}
                         />
                       )}
                       {renderSources(msg)}
@@ -482,16 +588,58 @@ function App() {
                         disabled={isTyping}
                       >
                         {msg.hospitalOffer.needs_emergency
-                          ? '가까운 응급실 찾기'
-                          : '네, 근처 병원 찾기'}
+                          ? t('offer.emergency', lang)
+                          : t('offer.yes', lang)}
                       </button>
                       <button
                         className="offer-btn"
                         onClick={() => handleHospitalOffer(msg.id, msg.hospitalOffer, false)}
                         disabled={isTyping}
                       >
-                        괜찮아요
+                        {t('offer.no', lang)}
                       </button>
+                    </div>
+                  )}
+                  {msg.regionPick && !msg.regionPick.done && (
+                    <div className="region-picker" role="group" aria-label={t('region.prompt', lang)}>
+                      <label>
+                        <span>{t('region.sido', lang)}</span>
+                        <select
+                          value={msg.regionPick.sido}
+                          onChange={(e) => updateRegionPick(msg.id, { sido: e.target.value, sigungu: '' })}
+                        >
+                          <option value="">{t('region.choose', lang)}</option>
+                          {REGION_LIST.map((r) => (
+                            <option key={r.ko} value={r.ko}>
+                              {regionName(r, lang)}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      {sigunguList(msg.regionPick.sido).length > 0 && (
+                        <label>
+                          <span>{t('region.sigungu', lang)}</span>
+                          <select
+                            value={msg.regionPick.sigungu}
+                            onChange={(e) => updateRegionPick(msg.id, { sigungu: e.target.value })}
+                          >
+                            <option value="">{t('region.choose', lang)}</option>
+                            {sigunguList(msg.regionPick.sido).map((g) => (
+                              <option key={g.ko} value={g.ko}>
+                                {regionName(g, lang)}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+                      <button
+                        className="offer-btn primary"
+                        onClick={() => handleRegionSearch(msg.id)}
+                        disabled={isTyping || !regionReady(msg.regionPick.sido, msg.regionPick.sigungu)}
+                      >
+                        {t('region.search', lang)}
+                      </button>
+                      <p className="region-hint">{t('region.hint', lang)}</p>
                     </div>
                   )}
                 </div>
@@ -504,36 +652,40 @@ function App() {
           <div className="message-wrapper bot">
             <img
               src={botProfile}
-              alt="챗봇 프로필"
+              alt={t('app.botAlt', lang)}
               className="bot-profile"
             />
             <div className="typing-indicator" style={{ display: 'block' }}>
-              입력 중
+              {t('app.typing', lang)}
             </div>
           </div>
         )}
         <div ref={messagesEndRef} />
       </div>
 
+      {/* 상담 번호 고정 안내 (위기 판정 이후 이 화면 동안) */}
+      {mentalPinned && (
+        <div className="mental-pinned markdown" role="note" aria-label={t('mental.pinnedLabel', lang)}
+          dangerouslySetInnerHTML={renderMarkdown(t('mental.pinned', lang))}
+        />
+      )}
+
       {/* 입력창 영역 */}
       <div className="chat-input">
         <input
           type="text"
           id="message-input"
-          placeholder="질문을 입력하세요..."
+          placeholder={t('app.placeholder', lang)}
           value={inputText}
           onChange={(e) => setInputText(e.target.value)}
           onKeyDown={handleKeyDown}
         />
         <button id="send-button" onClick={handleSendMessage}>
-          전송
+          {t('app.send', lang)}
         </button>
       </div>
       {/* 주의 문구: 의료 자문 없이 만든 응급 판정 기준이므로 항상 표시한다 */}
-      <p className="medical-disclaimer">
-        이 서비스는 의료 진단을 대신하지 않으며, 응급 여부 안내는 참고용입니다. 증상이 걱정되면 의료진과
-        상담하고, 위급하면 119에 연락하세요.
-      </p>
+      <p className="medical-disclaimer">{t('app.disclaimer', lang)}</p>
     </div>
   );
 }

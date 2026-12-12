@@ -31,6 +31,14 @@ EMERGENCY_URL = (
     "getEgytLcinfoInqire"
 )
 
+# 국립중앙의료원 응급의료기관 목록(지역 기반) 검색 API 주소
+# 위치 기반 검색(getEgytLcinfoInqire)과 같은 서비스라 활용신청을 따로 하지 않아도 된다
+EMERGENCY_LIST_URL = (
+    "https://apis.data.go.kr/B552657/"
+    "ErmctInfoInqireService/"
+    "getEgytListInfoInqire"
+)
+
 # 카카오 좌표 → 행정구역 변환 API 주소
 KAKAO_REGION_URL = "https://dapi.kakao.com/v2/local/geo/coord2regioncode.json"
 
@@ -225,3 +233,46 @@ def find_emergency(lat, lon, num_rows=5):
     )
 
     return hospitals
+
+
+def find_emergency_by_region(region, num_rows=5):
+    """
+    위치 대신 사용자가 고른 지역(시·도, 시·군·구)으로 응급의료기관을 검색한다.
+    좌표가 없으므로 거리는 계산하지 않고(distance_km=None) 기관 이름 가나다순으로 돌려준다.
+
+    Args:
+        region (dict): {"sido": "서울특별시", "sigungu": "강남구"} (세종시는 sigungu 없음)
+
+    Returns:
+        list: [{"name", "addr", "tel", "lat", "lon", "distance_km"}]
+    """
+    if not SERVICE_KEY:
+        raise ValueError("NMC_API_KEY가 설정되지 않았습니다.")
+
+    params = {
+        "serviceKey": SERVICE_KEY,
+        "numOfRows": 100,
+        "pageNo": 1,
+        "_type": "xml"
+    }
+    if region.get("sido"):
+        params["Q0"] = region["sido"]
+    if region.get("sigungu"):
+        params["Q1"] = region["sigungu"]
+
+    response = requests.get(EMERGENCY_LIST_URL, params=params, timeout=15)
+    response.raise_for_status()
+
+    hospitals = [
+        {
+            "name": item.findtext("dutyName") or "정보 없음",
+            "addr": item.findtext("dutyAddr") or "정보 없음",
+            "tel": item.findtext("dutyTel1") or "정보 없음",
+            "lat": _to_float(item.findtext("wgs84Lat")),
+            "lon": _to_float(item.findtext("wgs84Lon")),
+            "distance_km": None,
+        }
+        for item in _parse_nmc_items(response.content)
+    ]
+    hospitals.sort(key=lambda h: h["name"])
+    return hospitals[:num_rows]

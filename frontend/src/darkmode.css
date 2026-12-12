@@ -54,8 +54,20 @@ body.dark-mode {
 }
 
 .chat-container.dark .font-size-setting,
-.chat-container.dark .darkmode-setting {
+.chat-container.dark .darkmode-setting,
+.chat-container.dark .language-setting {
   color: #e0e0e0;
+}
+
+.chat-container.dark .mental-pinned {
+  color: #d9d2f0;
+  background: #2b2638;
+  border-top-color: #3d3550;
+}
+
+.chat-container.dark #language-select {
+  background: #333;
+  border-color: #555;
 }
 
 .chat-container.dark .close-btn {
@@ -146,4 +158,36 @@ body.dark-mode {
 
 .chat-container.dark .source-src {
   color: #aaa;
+}
+
+/* 다크모드 근거 두 영역·지역 선택 */
+.chat-container.dark .source-group-title,
+.chat-container.dark .region-picker label,
+.chat-container.dark .region-hint {
+  color: #bbb;
+}
+
+.chat-container.dark .source-group-case {
+  background: #3a3220;
+  border-color: #8a6d1f;
+}
+
+.chat-container.dark .source-btn.source-btn-case {
+  border-color: #d4a017;
+  color: #fde68a;
+}
+
+.chat-container.dark .source-btn.source-btn-case.active {
+  background: #8a6d1f;
+  color: #ffffff;
+}
+
+.chat-container.dark .source-case-notice {
+  color: #fde68a;
+}
+
+.chat-container.dark .region-picker select {
+  background: #2c2c2c;
+  border-color: #5e7399;
+  color: #e5e5e5;
 }
