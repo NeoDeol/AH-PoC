@@ -125,6 +125,15 @@ SYS_LANG_RULE = """
 # 다국어 라우터: smalltalk 답(reply)만 사용자 언어로. query(검색·진료과 추천용 재작성)는 기존처럼 한국어로 둔다
 SYS_ROUTE_LANG = "\n\n추가 규칙: 사용자의 언어는 {lang_name}입니다. smalltalk 의 reply 는 {lang_name}로 씁니다."
 
+# 평가 보완(2026-12-12): 다른 언어 답변의 언어 검사·재생성 (multilang.guard). 한국어 답변은 검사하지 않는다.
+#   생성 프롬프트(SYS_*)는 그대로 두고, 검사에 걸린 답변만 같은 자료로 한 번 다시 만든다.
+#   아래 추가 지시는 재생성 호출에만 시스템 프롬프트 끝에 붙는다 (SYS_ 이름이 아니라 프롬프트 해시에 들어가지 않는다).
+LANG_GUARD = True  # False면 검사·재생성을 하지 않는다 (수정 전과 같음)
+LANG_RETRY_NOTE = """
+
+[다시 쓰기] 이전 답변에 {lang_name}가 아닌 문장이나 한글 낱말이 섞였습니다. 답변 전체를 {lang_name}로만 씁니다. 한글은 약물명·수치·병명의 괄호 병기 안에서만 씁니다."""
+_lang_state = threading.local()
+
 SYS_LLM = """당신은 일반인에게 의학 정보를 설명하는 도우미입니다.
 진단을 내리거나 약 용량을 처방하지 않고, 필요하면 진료를 권합니다.
 5문장 이내로 쉽게 답합니다."""
@@ -641,6 +650,44 @@ def _abstain(reason, sources=None, top=None, queries=None, detail="", lang=None)
     }
 
 
+def last_lang_check():
+    """이 스레드에서 마지막으로 한 다른 언어 답변 검사 결과 (없으면 None). 읽으면 지운다. 평가·로그용."""
+    info = getattr(_lang_state, "info", None)
+    _lang_state.info = None
+    return info
+
+
+def _lang_guard(text, prompt, system, lang):
+    """다른 언어 답변 검사 → 걸리면 같은 자료로 1회 재생성. → 쓸 답변.
+    재생성 뒤에도 걸리면 허용되지 않은 한글이 적은 쪽을 쓴다. 로그에는 언어·사유·글자 수만 남긴다 (질문 원문 없음)."""
+    from multilang import guard
+
+    first = guard.check(text, lang)
+    info = {"lang": lang, "retried": False, "first": first.reasons, "bad_first": first.bad_hangul,
+            "final": first.reasons, "used": "first", "retry_sec": 0.0}
+    _lang_state.info = info
+    if first.ok:
+        return text
+    t = time.perf_counter()
+    retry_text = _call(prompt, system + LANG_RETRY_NOTE.format(lang_name=multilang.prompt_name(lang)))
+    info["retry_sec"] = round(time.perf_counter() - t, 3)
+    info["retried"] = True
+    if is_insufficient(retry_text):  # 재생성이 보류 문구면 처음 답변을 쓴다
+        info["used"] = "first"
+        _log(f"언어 검사: lang={lang} 사유={','.join(first.reasons)} → 재생성이 보류 문구라 처음 답변 사용")
+        return text
+    second = guard.check(retry_text, lang)
+    info["bad_second"] = second.bad_hangul
+    if second.ok:
+        info.update(final=[], used="retry")
+        return retry_text
+    pick = guard.better(first, second)
+    info.update(final=(first, second)[pick].reasons, used=("first", "retry")[pick])
+    _log(f"언어 검사: lang={lang} 재생성 후에도 실패 (처음 {','.join(first.reasons)} 한글 {first.bad_hangul}자 / "
+         f"재생성 {','.join(second.reasons)} 한글 {second.bad_hangul}자) → {info['used']} 사용")
+    return (text, retry_text)[pick]
+
+
 def answer(question, mode="rag", k=K, emergency=False, lang=None):
     """mode: "rag" | "llm" → {"answer", "sources", "insufficient", "reason", "top_score", "queries"}
     reason   : None | "not_answerable" | "low_score" | "no_evidence" (모듈 docstring 참고)
@@ -684,6 +731,10 @@ def answer(question, mode="rag", k=K, emergency=False, lang=None):
     text = _call(prompt, rag_system(emergency, lang_rule))
     if is_insufficient(text):
         return _abstain("no_evidence", sources, top, queries, "gemini insufficient", lang=lang)
+
+    # ③-1 다른 언어 답변의 언어 검사·재생성 (평가 보완 2026-12-12). 한국어 답변은 이 블록을 지나지 않는다.
+    if lang != multilang.DEFAULT and LANG_GUARD:
+        text = _lang_guard(text, prompt, rag_system(emergency, lang_rule), lang)
 
     # [1], [2, 3], [2,3,4] 형식 모두 인식
     cited = {

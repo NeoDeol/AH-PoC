@@ -1644,7 +1644,9 @@ def cmd_gate_llm(a):
     texts, meta = search._load_chunks(os.path.join(a.data_dir, "chunks.jsonl.gz"))
 
     def own_chunks(q):
-        return [{"text": texts[i], "src": meta["src"][i]} for i in feats[sha1(q)]["ids"][:K_MAIN]]
+        # ds·c_id도 넘겨 서비스와 같은 근거 유형 표시(증례 라벨)로 프롬프트를 만든다 (평가 보완 2026-12-12)
+        return [{"text": texts[i], "src": meta["src"][i], "ds": meta["ds"][i], "c_id": meta["c_id"][i]}
+                for i in feats[sha1(q)]["ids"][:K_MAIN]]
 
     def mx(q):
         return max(feats[sha1(q)]["cos"][:K_MAIN])
