@@ -1,6 +1,8 @@
 
 import os
 import json
+import re
+from functools import lru_cache
 
 from pathlib import Path
 from dotenv import load_dotenv
@@ -74,12 +76,55 @@ RESPONSE_SCHEMA = {
 }
 
 
-def recommend_dept(question):
+def _reason_language(lang):
+    """한국어가 아닌 지원 언어면 프롬프트용 언어 이름, 아니면 None (기존 프롬프트 그대로)."""
+    try:
+        import multilang
+    except ImportError:  # 저장소 루트가 경로에 없는 단독 실행
+        return None
+    code = multilang.normalize(lang)
+    if not code or code == multilang.DEFAULT:
+        return None
+    return multilang.prompt_name(code)
+
+
+_I18N_DIR = Path(__file__).resolve().parent.parent / "frontend" / "src" / "i18n"
+_HAN_KWA = re.compile(r"([一-鿿]+)과")  # "神经과" → "神经科" (한자 뒤에 붙은 한글 '과')
+
+
+@lru_cache(maxsize=None)
+def _dept_names(lang):
+    """화면용 진료과 번역 {한국어: 번역} (프론트 i18n 파일의 departments, 화면과 같은 이름). 없으면 {}."""
+    try:
+        with open(_I18N_DIR / f"{lang}.json", encoding="utf-8") as f:
+            return dict(json.load(f).get("departments") or {})
+    except (OSError, ValueError):
+        return {}
+
+
+def _localize_reason(reason, lang):
+    """한국어가 아닌 언어의 추천 이유에 섞인 한국어 진료과 이름을 그 언어 이름으로 바꾼다 (마무리 작업 2026-12-12).
+    실제 백엔드에서 zh 이유가 프롬프트 지시에도 "建议前往神经과就诊"처럼 한글을 섞었다. 한국어(None·ko)는 그대로."""
+    code = (lang or "ko").lower()
+    if not reason or code.startswith("ko"):
+        return reason
+    code = "zh" if code.startswith("zh") else code[:2]
+    names = _dept_names(code)
+    for ko in sorted(names, key=len, reverse=True):
+        reason = reason.replace(ko, names[ko])
+    if code in ("zh", "ja"):
+        reason = _HAN_KWA.sub(r"\1科", reason)
+    return reason
+
+
+def recommend_dept(question, lang=None):
     """
     사용자 증상을 분석하여 적절한 진료과를 추천한다.
 
     Args:
         question (str): 사용자 증상 및 질문
+        lang (str): 추천 이유(reason)를 쓸 언어 코드 (None·"ko"면 기존과 같다).
+                    department 는 언어와 관계없이 공공 API 코드와 맞는 한국어 이름 그대로다 (화면 번역은 프론트).
 
     Returns:
         dict:
@@ -142,7 +187,15 @@ def recommend_dept(question):
     {question}
     """
 
-    
+    lang_name = _reason_language(lang)
+    if lang_name:
+        prompt += (
+            f"\n    [언어] 사용자는 {lang_name} 사용자입니다. 추천 이유(reason)는 {lang_name}로 작성하세요. "
+            # 2026-12-12 마무리 작업: 실제 백엔드에서 zh 이유가 "建议前往神经과就诊"처럼 한국어 진료과 이름을 섞었다
+            f"추천 이유 안에서 진료과를 말할 때도 {lang_name} 진료과 명칭을 쓰고, 한글을 한 글자도 섞지 마세요. "
+            "department 값은 위 목록의 한국어 이름 그대로 고르세요 (번역하지 마세요).\n"
+        )
+
     response = None
     
     for attempt in range(MAX_ATTEMPTS):
@@ -181,7 +234,7 @@ def recommend_dept(question):
     return {
         "department": department,
         "dept_code": dept_code,
-        "reason": reason,
+        "reason": _localize_reason(reason, lang),
         "needs_emergency": needs_emergency
     }
 

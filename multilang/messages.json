@@ -1,0 +1,117 @@
+{
+  "_comment": "서버 고정 문구 4개 언어. ko 는 기존 상수(generate.py, backend/app.py, backend/emergency.py)와 글자 그대로 같아야 한다(tests/test_multilang.py). en/zh/ja 는 2026-12-12 야간 작업 에이전트(Claude)가 번역한 것: 원어민 검수 필요 (docs/translations/backend_messages.md). 전화번호(119, 109, 1588-9191, 1388, 1577-0199)는 번역하지 않는다.",
+  "answer.not_answerable": {
+    "ko": "진료비·예약·보험 같은 내용은 의학 문헌으로 답할 수 없어요. 병원이나 보험사에 직접 문의하시는 것이 정확합니다.",
+    "en": "Questions about medical fees, appointments, or insurance can't be answered from the medical literature. Please contact the hospital or your insurer directly for accurate information.",
+    "zh": "医疗费用、预约、保险等问题无法根据医学文献回答。请直接咨询医院或保险公司，以获得准确信息。",
+    "ja": "診療費・予約・保険などの内容は医学文献ではお答えできません。病院や保険会社に直接お問い合わせいただくのが確実です。"
+  },
+  "answer.no_evidence": {
+    "ko": "관련 의학 문헌을 충분히 찾지 못해 답변을 드리기 어렵습니다. 증상이 계속되면 진료를 받아 보세요.",
+    "en": "I couldn't find enough relevant medical literature to answer this. If your symptoms continue, please see a doctor.",
+    "zh": "未能找到足够的相关医学文献，难以回答。如果症状持续，请就医。",
+    "ja": "関連する医学文献が十分に見つからず、お答えするのが難しい状況です。症状が続く場合は受診してください。"
+  },
+  "route.off_topic": {
+    "ko": "저는 의학·건강 관련 질문만 도와드릴 수 있어요. 증상이나 질병, 치료에 대해 물어봐 주세요.",
+    "en": "I can only help with medical and health questions. Please ask about symptoms, diseases, or treatments.",
+    "zh": "我只能回答医学和健康相关的问题。请询问症状、疾病或治疗方面的问题。",
+    "ja": "医学・健康に関するご質問のみお手伝いできます。症状や病気、治療についてお尋ねください。"
+  },
+  "route.smalltalk": {
+    "ko": "안녕하세요! 궁금한 증상이나 질병, 건강 정보에 대해 물어봐 주세요.",
+    "en": "Hello! Feel free to ask about any symptoms, diseases, or health information.",
+    "zh": "您好！有任何症状、疾病或健康方面的问题，欢迎提问。",
+    "ja": "こんにちは！気になる症状や病気、健康情報について気軽にお尋ねください。"
+  },
+  "app.not_loaded": {
+    "ko": "검색 모듈이 아직 로드되지 않았습니다. 서버 준비가 끝난 뒤 다시 시도해 주세요.",
+    "en": "The search module is not loaded yet. Please try again once the server is ready.",
+    "zh": "检索模块尚未加载。请在服务器准备就绪后重试。",
+    "ja": "検索モジュールがまだ読み込まれていません。サーバーの準備ができてから再度お試しください。"
+  },
+  "app.answer_failed": {
+    "ko": "답변을 생성하는 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.",
+    "en": "An error occurred while generating the answer. Please try again in a moment.",
+    "zh": "生成回答时出错。请稍后重试。",
+    "ja": "回答の生成中にエラーが発生しました。しばらくしてから再度お試しください。"
+  },
+  "app.answer_timeout": {
+    "ko": "답변 생성 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요.",
+    "en": "Generating the answer took too long. Please try again in a moment.",
+    "zh": "生成回答超时。请稍后重试。",
+    "ja": "回答の生成がタイムアウトしました。しばらくしてから再度お試しください。"
+  },
+  "smalltalk.after_mental": {
+    "ko": "말씀해 주셔서 고마워요. 혹시 다시 힘든 마음이 들면 언제든 이야기해 주세요. 상담 전화는 24시간 열려 있어요. 건강에 관해 궁금한 점이 있으면 편하게 물어보세요.",
+    "en": "Thank you for telling me. If difficult feelings come back, you can talk to me anytime. The counseling lines are open 24 hours. Feel free to ask me any health questions, too.",
+    "zh": "谢谢您告诉我。如果再次感到难受，随时可以跟我说。心理咨询热线24小时开放。如果有健康方面的问题，也欢迎随时提问。",
+    "ja": "話してくださってありがとうございます。また辛い気持ちになったら、いつでも話してください。相談電話は24時間つながります。健康について気になることがあれば、気軽に聞いてください。"
+  },
+  "app.hospital_failed": {
+    "ko": "병원 정보를 가져오지 못했습니다. 잠시 후 다시 시도해 주세요.",
+    "en": "Couldn't retrieve hospital information. Please try again in a moment.",
+    "zh": "未能获取医院信息。请稍后重试。",
+    "ja": "病院情報を取得できませんでした。しばらくしてから再度お試しください。"
+  },
+  "emergency.E1": {
+    "ko": "지금 말씀하신 증상은 응급일 수 있습니다. 즉시 119에 전화하거나 가까운 응급실을 방문하세요.",
+    "en": "The symptoms you described may be an emergency. Call 119 immediately or go to the nearest emergency room.",
+    "zh": "您描述的症状可能是紧急情况。请立即拨打119，或前往最近的急诊室。",
+    "ja": "お伝えいただいた症状は緊急の可能性があります。すぐに119に電話するか、最寄りの救急外来を受診してください。"
+  },
+  "emergency.E2": {
+    "ko": "말씀하신 증상은 상황에 따라 응급 진료가 필요할 수 있습니다. 증상이 심하거나 갑자기 나빠지면 119에 전화하거나 가까운 응급실을 방문하세요.",
+    "en": "Depending on the situation, the symptoms you described may need emergency care. If they are severe or suddenly get worse, call 119 or go to the nearest emergency room.",
+    "zh": "根据具体情况，您描述的症状可能需要急诊治疗。如果症状严重或突然加重，请拨打119，或前往最近的急诊室。",
+    "ja": "お伝えいただいた症状は、状況によっては救急診療が必要になることがあります。症状が重い場合や急に悪化した場合は、119に電話するか、最寄りの救急外来を受診してください。"
+  },
+  "emergency.E1_MENTAL": {
+    "ko": "많이 힘드신 상황으로 보입니다. 혼자 견디지 않으셔도 됩니다. 지금 위험한 상황이라면 바로 119에 전화해 주세요.\n- 자살예방상담전화 **109** (24시간)\n- 생명의전화 1588-9191 (24시간 자살상담, 사이버상담)\n- 청소년전화 1388 (24시간 청소년 상담, 사이버상담)\n- 정신건강위기상담전화 1577-0199 (24시간 정신건강 상담)",
+    "en": "It sounds like you are going through a very hard time. You don't have to bear this alone. If you are in danger right now, please call 119 immediately.\n- Suicide Prevention Hotline (자살예방상담전화) **109** (24 hours)\n- Lifeline (생명의전화) 1588-9191 (24-hour suicide counseling, online counseling)\n- Youth Helpline (청소년전화) 1388 (24-hour youth counseling, online counseling)\n- Mental Health Crisis Line (정신건강위기상담전화) 1577-0199 (24-hour mental health counseling)",
+    "zh": "您现在似乎非常痛苦。您不必独自承受。如果现在处于危险之中，请立即拨打119。\n- 自杀预防咨询电话（자살예방상담전화）**109**（24小时）\n- 生命热线（생명의전화）1588-9191（24小时自杀咨询、网络咨询）\n- 青少年热线（청소년전화）1388（24小时青少年咨询、网络咨询）\n- 心理健康危机咨询电话（정신건강위기상담전화）1577-0199（24小时心理健康咨询）",
+    "ja": "とてもつらい状況のようです。一人で抱え込まなくて大丈夫です。今危険な状況であれば、すぐに119に電話してください。\n- 自殺予防相談電話（자살예방상담전화）**109**（24時間）\n- いのちの電話（생명의전화）1588-9191（24時間 自殺相談・オンライン相談）\n- 青少年電話（청소년전화）1388（24時間 青少年相談・オンライン相談）\n- 精神健康危機相談電話（정신건강위기상담전화）1577-0199（24時間 メンタルヘルス相談）"
+  },
+  "emergency.MENTAL_INFO": {
+    "ko": "혹시 지금 힘든 마음이 드신다면 언제든 도움을 받을 수 있습니다.\n- 자살예방상담전화 109 (24시간)\n- 생명의전화 1588-9191 (24시간 자살상담, 사이버상담)\n- 청소년전화 1388 (24시간 청소년 상담, 사이버상담)\n- 정신건강위기상담전화 1577-0199 (24시간 정신건강 상담)",
+    "en": "If you are going through a hard time right now, help is always available.\n- Suicide Prevention Hotline (자살예방상담전화) 109 (24 hours)\n- Lifeline (생명의전화) 1588-9191 (24-hour suicide counseling, online counseling)\n- Youth Helpline (청소년전화) 1388 (24-hour youth counseling, online counseling)\n- Mental Health Crisis Line (정신건강위기상담전화) 1577-0199 (24-hour mental health counseling)",
+    "zh": "如果您现在感到痛苦，随时都可以寻求帮助。\n- 自杀预防咨询电话（자살예방상담전화）109（24小时）\n- 生命热线（생명의전화）1588-9191（24小时自杀咨询、网络咨询）\n- 青少年热线（청소년전화）1388（24小时青少年咨询、网络咨询）\n- 心理健康危机咨询电话（정신건강위기상담전화）1577-0199（24小时心理健康咨询）",
+    "ja": "もし今つらい気持ちがあれば、いつでも助けを求めることができます。\n- 自殺予防相談電話（자살예방상담전화）109（24時間）\n- いのちの電話（생명의전화）1588-9191（24時間 自殺相談・オンライン相談）\n- 青少年電話（청소년전화）1388（24時間 青少年相談・オンライン相談）\n- 精神健康危機相談電話（정신건강위기상담전화）1577-0199（24時間 メンタルヘルス相談）"
+  },
+  "hospital.emergency_suspected": {
+    "ko": "응급 상황이 의심됩니다. 즉시 119에 연락하거나 가까운 응급실을 방문하세요.",
+    "en": "This may be an emergency. Call 119 right away or go to the nearest emergency room.",
+    "zh": "可能是紧急情况。请立即拨打119，或前往最近的急诊室。",
+    "ja": "緊急の可能性があります。すぐに119に連絡するか、近くの救急外来を受診してください。"
+  },
+  "hospital.no_location": {
+    "ko": "위치 정보가 없어 근처 병원을 찾을 수 없습니다.",
+    "en": "We can't find nearby hospitals because location information is unavailable.",
+    "zh": "没有位置信息，无法查找附近的医院。",
+    "ja": "位置情報がないため、近くの病院を探せません。"
+  },
+  "hospital.dept_undecided": {
+    "ko": "증상만으로 진료과를 정하기 어려워 병원 검색을 생략했습니다.",
+    "en": "We skipped the hospital search because the department could not be determined from the symptoms alone.",
+    "zh": "仅凭症状难以确定就诊科室，因此未进行医院搜索。",
+    "ja": "症状だけでは診療科を決めにくいため、病院検索を省略しました。"
+  },
+  "hospital.no_region": {
+    "ko": "현재 위치의 행정구역을 확인할 수 없습니다.",
+    "en": "We couldn't identify the administrative region of your current location.",
+    "zh": "无法确认当前位置所属的行政区。",
+    "ja": "現在地の行政区域を確認できません。"
+  },
+  "hospital.none_found": {
+    "ko": "근처에서 해당 진료과 병원을 찾지 못했습니다.",
+    "en": "No hospitals with this department were found nearby.",
+    "zh": "附近未找到该科室的医院。",
+    "ja": "近くに該当する診療科の病院が見つかりませんでした。"
+  },
+  "hospital.none_found_region": {
+    "ko": "선택한 지역에서 해당 진료과 병원을 찾지 못했습니다.",
+    "en": "No hospitals with this department were found in the selected area.",
+    "zh": "在所选地区未找到该科室的医院。",
+    "ja": "選択した地域に該当する診療科の病院が見つかりませんでした。"
+  }
+}

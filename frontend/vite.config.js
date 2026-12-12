@@ -1,5 +1,5 @@
 import react from '@vitejs/plugin-react'
-import { defineConfig, loadEnv } from 'vite'
+import { defineConfig, loadEnv, searchForWorkspaceRoot } from 'vite'
 import mockGemini from './mockGemini.js'
 
 // https://vite.dev/config/
@@ -8,5 +8,11 @@ export default defineConfig(({ mode }) => {
   const rootEnv = loadEnv(mode, '..', '')
   return {
     plugins: [react(), mockGemini(rootEnv)],
+    server: {
+      fs: {
+        // 지원 언어 목록(multilang/languages.json)을 백엔드와 같은 파일에서 읽으려고 그 폴더만 더 허용한다
+        allow: [searchForWorkspaceRoot(process.cwd()), '../multilang'],
+      },
+    },
   }
 })

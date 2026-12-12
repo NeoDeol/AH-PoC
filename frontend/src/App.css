@@ -5,7 +5,9 @@
 }
 
 body {
-  font-family: 'Apple SD Gothic Neo', 'Noto Sans KR', sans-serif;
+  /* 한국어 글꼴 우선 (기존과 같음). 뒤의 글꼴은 한글 글꼴에 없는 중국어·일본어 글자를 위한 대체 글꼴 */
+  font-family: 'Apple SD Gothic Neo', 'Noto Sans KR', 'Malgun Gothic', 'PingFang SC', 'Microsoft YaHei',
+    'Noto Sans SC', 'Hiragino Sans', 'Yu Gothic', 'Meiryo', 'Noto Sans JP', sans-serif;
   line-height: 1.6;
   color: #333;
   background-color: #f9f9f9;
@@ -332,6 +334,58 @@ body {
   margin-top: 8px;
 }
 
+/* 위기 판정 이후 상담 번호 고정 안내 (입력창 위, 작게) */
+.mental-pinned {
+  padding: 6px 16px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #4a3f6b;
+  background: #f3f0fb;
+  border-top: 1px solid #e2dcf3;
+}
+
+.mental-pinned p {
+  margin: 0;
+}
+
+.language-setting {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-top: 20px;
+  font-size: 14px;
+  color: #333;
+}
+
+#language-select {
+  font: inherit;
+  padding: 2px 6px;
+  border: 1px solid #ccc;
+  border-radius: 6px;
+  background: #fff;
+  color: inherit;
+}
+
+/* 다국어: 같은 한자라도 언어마다 글자 모양이 달라서(예: 骨·直) 언어별로 그 지역 글꼴을 먼저 쓴다.
+   화면 언어(<html lang>)와, 서버가 알려 준 답변 언어(말풍선의 lang 속성) 모두에 적용된다 */
+html:lang(zh) body,
+.markdown[lang='zh'] {
+  font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Noto Sans CJK SC', 'Apple SD Gothic Neo',
+    'Noto Sans KR', 'Malgun Gothic', sans-serif;
+}
+
+html:lang(ja) body,
+.markdown[lang='ja'] {
+  font-family: 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Yu Gothic', 'Meiryo', 'Noto Sans JP',
+    'Noto Sans CJK JP', 'Apple SD Gothic Neo', 'Noto Sans KR', 'Malgun Gothic', sans-serif;
+}
+
+/* 화면은 중국어·일본어인데 답변이 한국어인 경우 */
+.markdown[lang='ko'] {
+  font-family: 'Apple SD Gothic Neo', 'Noto Sans KR', 'Malgun Gothic', sans-serif;
+}
+
 .darkmode-setting {
   display: flex;
   justify-content: space-between;
@@ -599,4 +653,72 @@ input[type="range"]::-moz-range-thumb {
   line-height: 1.5;
   max-height: 320px;
   overflow-y: auto;
+}
+
+/* 참고 근거 두 영역: 확인된 근거 / 개별 증례(T3) + 일반화 고지 */
+.source-group + .source-group {
+  margin-top: 8px;
+}
+
+.source-group-title {
+  font-size: 0.9em;
+  color: #444;
+  margin-bottom: 4px;
+}
+
+.source-group-case {
+  padding: 6px 8px;
+  background: #fff8e6;
+  border: 1px dashed #e0b44c;
+  border-radius: 8px;
+}
+
+.source-btn.source-btn-case {
+  border-color: #b7791f;
+  color: #8a5a00;
+}
+
+.source-btn.source-btn-case.active {
+  background: #b7791f;
+  color: #ffffff;
+}
+
+.source-case-notice {
+  margin: 6px 0 0;
+  font-size: 0.85em;
+  color: #6b4e00;
+}
+
+/* 지역 직접 선택 (위치를 얻지 못했을 때) */
+.region-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+  margin-top: -5px;
+  margin-bottom: 15px;
+}
+
+.region-picker label {
+  display: flex;
+  flex-direction: column;
+  font-size: 0.85em;
+  color: #444;
+  gap: 2px;
+}
+
+.region-picker select {
+  padding: 6px 8px;
+  border: 1px solid #b8c4dc;
+  border-radius: 8px;
+  background: #ffffff;
+  min-width: 140px;
+  font-size: 1em;
+}
+
+.region-hint {
+  flex-basis: 100%;
+  margin: 0;
+  font-size: 0.8em;
+  color: #666;
 }

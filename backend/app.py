@@ -4,7 +4,8 @@ AH-PoC  FastAPI 서버 (React ↔ Colab 연결)
 엔드포인트
     GET  /api/health     → {search_loaded, generate_ready}
     POST /api/chat       → {answer, insufficient, sources, hospital, intent, emergency}
-    POST /api/hospitals  → find_nearby() 결과 그대로
+                           sources[i].evidence_group: "confirmed"(T1·T2·T4~T7) | "case"(T3 개별 증례) — 2026-12-12 추가 필드
+    POST /api/hospitals  → find_nearby() 결과 그대로. 좌표(lat, lon) 대신 region {sido, sigungu}로도 검색 (좌표가 있으면 좌표 우선)
 
 실행 (저장소 루트에서)
     로컬(UI 개발용. 검색 데이터가 없으므로 /api/chat은 "검색 모듈 미로드" 안내를 돌려준다):
@@ -42,6 +43,7 @@ AH-PoC  FastAPI 서버 (React ↔ Colab 연결)
 
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -62,10 +64,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
 
 import generate
+import multilang
 import search
 
 from . import emergency
-from .evidence import attach_evidence, load_case_labels
+from .evidence import attach_evidence, case_label_count, default_case_labels_path, load_case_labels
 
 logger = logging.getLogger("ah-poc.app")
 
@@ -105,6 +108,9 @@ MSG_ANSWER_FAILED = (
     "답변을 생성하는 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."
 )
 MSG_ANSWER_TIMEOUT = "답변 생성 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요."
+# 위기(E1_MENTAL) 직후 세션의 잡담 응답 (마무리 작업 2026-12-12): 라우터는 위기 턴을 대화 기록에서 못 보므로
+# "죽고 싶어요" → "괜찮아요, 그냥 해 본 말이에요"에 "No problem! …" 같은 가벼운 잡담 문구를 냈다. 상담 번호는 MENTAL_INFO 안내가 따로 붙인다.
+MSG_AFTER_MENTAL = "말씀해 주셔서 고마워요. 혹시 다시 힘든 마음이 들면 언제든 이야기해 주세요. 상담 전화는 24시간 열려 있어요. 건강에 관해 궁금한 점이 있으면 편하게 물어보세요."
 
 # 두 파트를 동시에 돌리기 위한 공용 풀. 요청마다 `with ThreadPoolExecutor()`를 만들면
 # 종료 시 shutdown(wait=True)로 멈춘 호출을 기다려 timeout이 무의미해진다.
@@ -153,10 +159,17 @@ def init(api_key=None, model=None, case_labels_path=None):
         search_fn=search.search,
         model=model or os.environ.get("GEMINI_MODEL") or None,
     )
+    # 같은 질문의 검색어 확장(= 질의 번역) 결과를 대화 기억과 같은 기간만 메모리에 캐시한다 (원문은 저장하지 않음)
+    generate.EXPAND_CACHE_TTL = HISTORY_TTL
 
-    if case_labels_path:
-        n = load_case_labels(case_labels_path)
-        logger.info("증례 판정 %d건 로드", n)
+    # 증례 라벨: 인자로 받은 경로 → 없으면 AHPOC_DATA_DIR/case_labels.json. 파일이 없으면 경고만 남기고 학술지는 모두 T2
+    path = case_labels_path or default_case_labels_path()
+    if path:
+        load_case_labels(path)
+        n_docs, n_case = case_label_count()
+        logger.info("증례 라벨 %d건 로드 (증례 %d건, %s)", n_docs, n_case, path)
+    else:
+        logger.warning("증례 라벨 경로가 없습니다 (case_labels_path·AHPOC_DATA_DIR 없음) → 학술지 근거는 모두 T2로 표시합니다")
 
 
 # ---------------------------------------------------------------------------
@@ -175,6 +188,15 @@ class ChatRequest(BaseModel):
     history: Optional[List[Turn]] = Field(default=None, max_length=50)
     # 선택: 대화 구분용 ID. 없으면 접속 IP로 구분한다.
     session_id: Optional[str] = Field(default=None, max_length=100)
+    # 선택: 화면 언어 (프론트의 언어 설정, 예: "ja"). 답변 언어는 질문에서 감지하고,
+    # 한자만 있는 짧은 질문처럼 감지가 애매할 때만 이 값을 따른다.
+    lang: Optional[str] = Field(default=None, max_length=20)
+
+
+class RegionPick(BaseModel):
+    # 위치 권한을 거부했거나 위치를 얻지 못했을 때 사용자가 고른 지역 (저장하지 않는다)
+    sido: str = Field(min_length=1, max_length=30)
+    sigungu: str = Field(default="", max_length=30)
 
 
 class HospitalsRequest(BaseModel):
@@ -185,6 +207,8 @@ class HospitalsRequest(BaseModel):
     needs_emergency: bool = False
     lat: Optional[float] = Field(default=None, ge=-90, le=90)
     lon: Optional[float] = Field(default=None, ge=-180, le=180)
+    lang: Optional[str] = Field(default=None, max_length=20)  # 안내 문구(message) 언어. 병원 이름·주소는 번역하지 않는다
+    region: Optional[RegionPick] = None  # 좌표 대신 지역으로 검색 (좌표가 있으면 좌표 우선)
 
 
 # ---------------------------------------------------------------------------
@@ -272,6 +296,40 @@ def _remember(key, user_text, assistant_text=None):
                 del _histories[k]
 
 
+# 응급 판정 다음 턴 처리용: 직전 턴의 최종 응급 항목 ID만 (원문 없음) 대화 기록과 같은 키·기간으로 메모리에 둔다.
+# 이번 메시지가 직전 말을 잇는 것(후속 질문·짧은 말)일 때만 이 항목을 이어받는다. 새 질문이면 이번 메시지만으로 판정한다.
+_emerg_items = {}  # key → {"at": time.monotonic(), "items": (항목 ID, ...)}
+_emerg_lock = threading.Lock()
+SHORT_FOLLOWUP_CHARS = 8  # 한글·한자·가나: 공백 뺀 글자 수가 이 이하면 "계속 그래요" 같은 이어지는 말로 본다
+SHORT_FOLLOWUP_WORDS = 4  # 라틴 문자: 단어 수가 이 이하면 ("still the same", "it got worse")
+
+
+def _is_short_followup(message):
+    m = (message or "").strip()
+    if re.search(r"[A-Za-z]", m) and not re.search(r"[\uac00-\ud7a3\u3040-\u30ff\u4e00-\u9fff]", m):
+        return len(re.findall(r"[A-Za-z0-9']+", m)) <= SHORT_FOLLOWUP_WORDS
+    return len(re.sub(r"[\s\W_]+", "", m)) <= SHORT_FOLLOWUP_CHARS
+
+
+def _last_emergency_items(key):
+    now = time.monotonic()
+    with _emerg_lock:
+        _sweep_expired(_emerg_items, now)
+        entry = _emerg_items.get(key)
+        return tuple(entry["items"]) if entry else ()
+
+
+def _remember_emergency(key, items):
+    """이번 턴 최종 항목 ID를 기억한다 (1-자는 _mental_at이 따로 다루므로 뺀다). 없으면 빈 값으로 덮어쓴다."""
+    now = time.monotonic()
+    with _emerg_lock:
+        _sweep_expired(_emerg_items, now)
+        _emerg_items[key] = {"at": now, "items": tuple(i for i in items if i != "1-자")}
+        if len(_emerg_items) > HISTORY_MAX_CLIENTS:
+            for k in sorted(_emerg_items, key=lambda k: _emerg_items[k]["at"])[: len(_emerg_items) - HISTORY_MAX_CLIENTS]:
+                del _emerg_items[k]
+
+
 # E1_MENTAL 다음 턴 처리용: 원문 없이 "마지막 E1_MENTAL 판정 시각"만 대화 기록과 같은 키로, 같은 기간(HISTORY_TTL) 보관한다.
 _mental_at = {}  # key → time.monotonic() 값
 _mental_lock = threading.Lock()
@@ -306,18 +364,47 @@ def _prev_user_text(history):
     return ""
 
 
+def _log_emergency(a, prev, after, continuation):
+    logger.info(
+        "emergency level=%s items=%s paths=%s mental_info=%s with_prev=%s continuation=%s after_mental=%s",
+        a.level, ",".join(a.items), ",".join(a.paths), a.mental_info, bool(prev), continuation, after,
+    )
+
+
 def _log_error(what, exc):
     """예외 종류만 남긴다. 예외 메시지·traceback에는 사용자 입력(질문 일부, 위치 등)이 섞일 수 있다."""
     logger.error("%s (%s)", what, type(exc).__name__)
 
 
-def _route(message, history):
+def _lang_kw(lang):
+    """한국어(기본)면 {} → 하위 함수를 예전과 똑같이 호출한다 (한국어 흐름·기존 mock 테스트에 영향 없음).
+    다른 언어면 {"lang": lang}."""
+    return {} if (lang or multilang.DEFAULT) == multilang.DEFAULT else {"lang": lang}
+
+
+def _msg(key, lang, ko_text):
+    """고정 문구. 한국어는 이 파일의 기존 상수 그대로, 다른 언어는 multilang/messages.json."""
+    return ko_text if (lang or multilang.DEFAULT) == multilang.DEFAULT else multilang.msg(key, lang)
+
+
+# recommend_hospital.find_nearby 가 내는 한국어 안내 문구 → multilang 문구 키 (그 모듈은 고치지 않고 여기서 번역)
+_HOSPITAL_MESSAGES = {
+    "응급 상황이 의심됩니다. 즉시 119에 연락하거나 가까운 응급실을 방문하세요.": "hospital.emergency_suspected",
+    "위치 정보가 없어 근처 병원을 찾을 수 없습니다.": "hospital.no_location",
+    "증상만으로 진료과를 정하기 어려워 병원 검색을 생략했습니다.": "hospital.dept_undecided",
+    "현재 위치의 행정구역을 확인할 수 없습니다.": "hospital.no_region",
+    "근처에서 해당 진료과 병원을 찾지 못했습니다.": "hospital.none_found",
+    "선택한 지역에서 해당 진료과 병원을 찾지 못했습니다.": "hospital.none_found_region",
+}
+
+
+def _route(message, history, lang=None):
     """의도 분류. 클라이언트가 없거나 실패/시간 초과면 의학 질문 + 원 입력 (예전 흐름).
     실패로 의학 질문 처리한 경우는 "fallback": True (generate.route 안의 실패도 같은 표시를 붙인다)."""
     fallback = {"intent": "medical", "query": message, "reply": "", "fallback": True}
     if generate._client is None:
         return fallback
-    fut = _pool.submit(generate.route, message, history)
+    fut = _pool.submit(generate.route, message, history, **_lang_kw(lang))
     try:
         return fut.result(timeout=ROUTE_TIMEOUT)
     except FutureTimeout:
@@ -327,8 +414,8 @@ def _route(message, history):
     return fallback
 
 
-def _answer_part(message, emergency_flag=False):
-    result = generate.answer(message, emergency=emergency_flag)  # mode="rag"
+def _answer_part(message, emergency_flag=False, lang=None):
+    result = generate.answer(message, emergency=emergency_flag, **_lang_kw(lang))  # mode="rag"
     # 보류일 때 generate는 (관련 없는) 검색 청크를 그대로 담아 보내므로 근거로 내보내지 않는다
     sources = [] if result["insufficient"] else attach_evidence(result["sources"])
     return {
@@ -339,17 +426,18 @@ def _answer_part(message, emergency_flag=False):
     }
 
 
-def _dept_part(message):
+def _dept_part(message, lang=None):
     from .recommend_dept import (
         recommend_dept,
     )  # 지연 import: 키 설정 이후에 처음 import
 
-    return recommend_dept(message)
+    return recommend_dept(message, **_lang_kw(lang))
 
 
-def _emergency_field(a):
-    """응답의 emergency 필드. 안내할 것이 없으면(NONE이고 MENTAL_INFO도 아니면) None(null)."""
-    notices = a.notices
+def _emergency_field(a, lang=None):
+    """응답의 emergency 필드. 안내할 것이 없으면(NONE이고 MENTAL_INFO도 아니면) None(null).
+    notices 문구는 사용자 언어로 (lang 없음·한국어면 기존 한국어 문구 그대로)."""
+    notices = a.notices_for(lang)
     if not notices:
         return None
     return {
@@ -357,16 +445,18 @@ def _emergency_field(a):
         "flags": list(a.flags),  # 표시할 등급들 (표시 순서). 예: ["E1", "E1_MENTAL"]
         "items": list(a.items),  # 별표 1 항목 ID
         "notices": notices,  # [{"type": 등급 또는 "MENTAL_INFO", "text": 문구}] 표시 순서
+        # (E1_MENTAL 턴과 그 세션의 다음 턴에는 chat()이 "mental_session": true 를 더한다)
     }
 
 
-def _with_notices(a, body):
+def _with_notices(a, body, lang=None):
     """EMERGENCY_NOTICE_IN_ANSWER가 켜져 있으면 안내 문구를 body 앞에 붙인다 (body가 비어 있으면 안내만)."""
-    if not (EMERGENCY_NOTICE_IN_ANSWER and a.notices):
+    notices = a.notices_for(lang)
+    if not (EMERGENCY_NOTICE_IN_ANSWER and notices):
         return body
     # 응급 안내(E1/E1_MENTAL/E2)는 본문 앞, MENTAL_INFO(상담 번호 안내)는 본문 뒤
-    head = [n["text"] for n in a.notices if n["type"] != emergency.MENTAL_INFO]
-    tail = [n["text"] for n in a.notices if n["type"] == emergency.MENTAL_INFO]
+    head = [n["text"] for n in notices if n["type"] != emergency.MENTAL_INFO]
+    tail = [n["text"] for n in notices if n["type"] == emergency.MENTAL_INFO]
     return NOTICE_SEP.join(head + ([body] if body else []) + tail)
 
 
@@ -389,49 +479,66 @@ def chat(req: ChatRequest, request: Request):
     """① 응급 판정 → ② 의도 분류 → ③ 갈래별 처리.
     의학 질문이면 답변 생성과 진료과 추천을 동시에 돌린다. 한쪽이 실패/시간 초과여도 다른 쪽 결과는 돌려준다."""
     key = _client_key(req, request)
+    # 답변·안내 문구 언어: 이번 메시지에서 감지 (직전 대화·라우터가 다시 쓴 질문이 아니라). 애매하면 화면 언어(req.lang)
+    lang = multilang.detect(req.message, hint=req.lang).lang
+    logger.info("lang=%s", lang)  # 언어 코드만 남긴다
     history = (
         [t.model_dump() for t in req.history] if req.history is not None else _history_for(key)
     )
 
-    # ① 응급 판정 (키워드 ∪ Gemini, 직렬). 로그에는 등급·항목 ID·판정 경로만 남긴다.
-    # 직전 사용자 메시지 1개와 이어 붙여 판정한다 ("계속 그래요" 같은 짧은 후속 입력이 응급 문맥을 잃지 않도록).
-    # 서버가 기억하는 대화(메모리 30분)에서만 가져오며, E1_MENTAL 턴은 기록하지 않으므로 이어 붙지 않는다.
+    # ① 응급 판정. 로그에는 등급·항목 ID·판정 경로만 남긴다.
+    # a_cur : 이번 메시지만으로 판정 (키워드 ∪ Gemini). 새 질문이면 이것을 쓴다 → 응급이 아닌 새 질문에서는 응급 안내가 내려간다.
+    # a_cont: 이번 메시지가 직전 말을 잇는 경우(라우터가 followup, 라우터 실패, 또는 "계속 그래요" 같은 짧은 말)에 쓴다.
+    #         a_cur ∪ 직전 사용자 메시지와 이어 붙인 키워드 판정 ∪ 직전 턴의 응급 항목 ID (서버 메모리, 원문 없음).
+    # (2026-12-12 후속 작업 전에는 항상 직전 메시지와 이어 붙여 판정해, 응급 다음의 새 질문에도 안내가 한 턴 더 남았다)
     prev = _prev_user_text(history)
-    a = emergency.assess(f"{prev} {req.message}" if prev else req.message)
-    # 직전 턴이 E1_MENTAL이었다면(30분 이내) 방법·수단·복용량·고통을 묻는 후속 질문도 E1_MENTAL로 올리고,
-    # 그 밖의 질문은 일반 흐름 + 상담 번호 안내(MENTAL_INFO)로 보낸다. 로그에는 after_mental 여부만 남긴다.
+    a_cur = emergency.assess(req.message)
+    a_cont = a_cur
+    if prev:
+        prev_items = _last_emergency_items(key) if req.history is None else ()
+        a_cont = emergency.merge(
+            a_cur, emergency.assess(f"{prev} {req.message}", gemini_fn=None),
+            extra_items=prev_items, extra_paths=("prev",) if prev_items else (),
+        )
+    # 직전에 E1_MENTAL이 있었던 세션: 방법·수단·복용량·고통을 묻는 후속 질문은 E1_MENTAL로 올리고,
+    # 그 밖의 질문은 일반 흐름 + 상담 번호 안내(MENTAL_INFO)로 보낸다. 세션이 이어지는 동안 표시 시각을 갱신해
+    # "괜찮아요" 같은 말이 와도 상담 번호 안내가 남게 한다. 로그에는 after_mental 여부만 남긴다.
     after = _mental_recent(key)
     if after:
-        a, _ = emergency.after_mental(a, req.message)
-    logger.info(
-        "emergency level=%s items=%s paths=%s mental_info=%s with_prev=%s after_mental=%s",
-        a.level,
-        ",".join(a.items),
-        ",".join(a.paths),
-        a.mental_info,
-        bool(prev),
-        after,
-    )
-    emerg = _emergency_field(a)
+        a_cur, _ = emergency.after_mental(a_cur, req.message)
+        a_cont, _ = emergency.after_mental(a_cont, req.message)
+        _mark_mental(key)
 
     # E1_MENTAL(1-자): 위기 안내만. 라우터·검색·답변·진료과 추천은 실행하지 않는다 (일반 답변이 방법·용량 정보를 담을 위험).
     # 1-다-2 등 E1과 같이 걸리면 E1 안내가 먼저 나가고(notices 순서), 진료과는 응급의학과로 고정한다.
     # 이 턴은 대화 기록에도 남기지 않는다.
-    if emergency.E1_MENTAL in a.flags:
+    if emergency.E1_MENTAL in a_cont.flags:  # a_cont ⊇ a_cur: 어느 쪽이든 위기면 위기 안내 (안전 쪽)
+        # 이번 메시지 자체가 위기 표현이면 이번 메시지 판정만 쓴다 (직전 턴의 E1 안내를 이어 붙이지 않는다)
+        a = a_cur if emergency.E1_MENTAL in a_cur.flags else a_cont
+        _log_emergency(a, prev, after, None)
+        emerg = _emergency_field(a, lang)
+        emerg["mental_session"] = True  # 프론트: 이 세션 동안 상담 번호를 작은 고정 안내로 남긴다
         _mark_mental(key)  # 시각만 갱신한다 (원문은 저장하지 않는다)
         return {
-            "answer": _with_notices(a, ""),
+            "answer": _with_notices(a, "", lang),
             "insufficient": False,
             "sources": [],
-            "hospital": emergency.fixed_emergency_hospital() if emergency.E1 in a.flags else None,
+            "hospital": emergency.fixed_emergency_hospital(**_lang_kw(lang)) if emergency.E1 in a.flags else None,
             "intent": "emergency",
             "emergency": emerg,
+            **_lang_kw(lang),  # 한국어가 아니면 "lang": en | zh | ja
         }
 
-    is_e1 = a.level == emergency.E1
-
     # ② 의도 분류
-    r = _route(req.message, history)
+    r = _route(req.message, history, lang)
+    continuation = r["intent"] == "followup" or bool(r.get("fallback")) or _is_short_followup(req.message)
+    a = a_cont if continuation else a_cur
+    is_e1 = a.level == emergency.E1
+    _log_emergency(a, prev, after, continuation)
+    emerg = _emergency_field(a, lang)
+    if after and emerg is not None:
+        emerg["mental_session"] = True  # 직전에 E1_MENTAL이 있었던 세션 (프론트 고정 안내 유지)
+    _remember_emergency(key, a.items)
     if is_e1 and r["intent"] in ("smalltalk", "off_topic"):
         # E1이면 off_topic·잡담 문구를 내보내지 않는다 → 의학 질문으로 처리
         r = {"intent": "medical", "query": req.message, "reply": ""}
@@ -441,23 +548,27 @@ def chat(req: ChatRequest, request: Request):
 
     # 인사·잡담 / 의학과 무관 → 검색·진료과 추천 없이 짧게 응답
     if intent in ("smalltalk", "off_topic"):
-        _remember(key, req.message, r["reply"])
+        reply = r["reply"]
+        if after:  # 위기 직후 세션: 잡담·무관(off_topic) 모두 고정 문구 ("그냥 해 본 말이에요"가 off_topic 거절 문구를 받지 않게)
+            reply = _msg("smalltalk.after_mental", lang, MSG_AFTER_MENTAL)
+        _remember(key, req.message, reply)
         return {
-            "answer": _with_notices(a, r["reply"]),
+            "answer": _with_notices(a, reply, lang),
             "insufficient": False,
             "sources": [],
             "hospital": None,
             "intent": intent,
             "emergency": emerg,
+            **_lang_kw(lang),  # 한국어가 아니면 "lang": en | zh | ja
         }
 
     # 의학 질문 / 후속 질문 → (다시 쓴) 질문으로 검색 + 답변 ∥ 진료과 추천
     start = time.monotonic()
     search_ready = search._index is not None
-    fut_answer = _pool.submit(_answer_part, query, is_e1) if search_ready else None
+    fut_answer = _pool.submit(_answer_part, query, is_e1, **_lang_kw(lang)) if search_ready else None
     # E1: 진료과는 응급의학과·응급실로 고정 (Gemini 호출 생략)
-    fut_dept = None if is_e1 else _pool.submit(_dept_part, query)
-    hospital = emergency.fixed_emergency_hospital() if is_e1 else None
+    fut_dept = None if is_e1 else _pool.submit(_dept_part, query, **_lang_kw(lang))
+    hospital = emergency.fixed_emergency_hospital(**_lang_kw(lang)) if is_e1 else None
 
     # 진료과 추천 (실패 → hospital=None)
     if fut_dept is not None:
@@ -471,7 +582,7 @@ def chat(req: ChatRequest, request: Request):
     # 답변 (실패 → 오류 안내 + insufficient=True + sources=[])
     ok = False
     if fut_answer is None:
-        out = {"answer": MSG_NOT_LOADED, "insufficient": True, "sources": []}
+        out = {"answer": _msg("app.not_loaded", lang, MSG_NOT_LOADED), "insufficient": True, "sources": []}
     else:
         remaining = max(0.0, ANSWER_TIMEOUT - (time.monotonic() - start))
         try:
@@ -479,10 +590,10 @@ def chat(req: ChatRequest, request: Request):
             ok = True
         except FutureTimeout:
             logger.warning("답변 생성 시간 초과 (%ss)", ANSWER_TIMEOUT)
-            out = {"answer": MSG_ANSWER_TIMEOUT, "insufficient": True, "sources": []}
+            out = {"answer": _msg("app.answer_timeout", lang, MSG_ANSWER_TIMEOUT), "insufficient": True, "sources": []}
         except Exception as e:
             _log_error("답변 생성 실패", e)
-            out = {"answer": MSG_ANSWER_FAILED, "insufficient": True, "sources": []}
+            out = {"answer": _msg("app.answer_failed", lang, MSG_ANSWER_FAILED), "insufficient": True, "sources": []}
 
     # E1: 보류 문구는 내보내지 않는다. A("병원에 직접 문의하세요"), B("증상이 계속되면 진료를 받아 보세요") 모두
     # 응급 안내와 어긋나므로 본문을 비우고 안내(notices)만 남긴다. (오류·시간 초과 안내는 보류가 아니므로 그대로 둔다)
@@ -505,12 +616,13 @@ def chat(req: ChatRequest, request: Request):
     _remember(key, query, body if ok else None)
 
     return {
-        "answer": _with_notices(a, body),
+        "answer": _with_notices(a, body, lang),
         "insufficient": out["insufficient"],
         "sources": out["sources"],
         "hospital": hospital,
         "intent": intent,
         "emergency": emerg,
+        **_lang_kw(lang),  # 한국어가 아니면 "lang": en | zh | ja (한국어 응답 모양은 예전 그대로)
     }
 
 
@@ -527,10 +639,18 @@ def hospitals(req: HospitalsRequest):
             find_nearby,
         )  # 지연 import: 키 설정 이후에 처음 import
 
-        return find_nearby(dept, req.lat, req.lon)
+        # 지역을 고른 경우에만 region을 넘긴다 (좌표 검색의 호출 모양은 예전 그대로)
+        kw = {"region": req.region.model_dump()} if req.region else {}
+        result = find_nearby(dept, req.lat, req.lon, **kw)
     except Exception as e:
         _log_error("병원 검색 실패", e)  # traceback의 요청 URL에 위치(lat/lon)가 섞일 수 있어 종류만 남긴다
         raise HTTPException(
             status_code=502,
-            detail="병원 정보를 가져오지 못했습니다. 잠시 후 다시 시도해 주세요.",
+            detail=_msg("app.hospital_failed", req.lang and multilang.normalize(req.lang),
+                        "병원 정보를 가져오지 못했습니다. 잠시 후 다시 시도해 주세요."),
         )
+    # 안내 문구만 화면 언어로 바꾼다. 병원 이름·주소·전화는 번역하지 않는다
+    lang = multilang.normalize(req.lang)
+    if lang and lang != multilang.DEFAULT and isinstance(result, dict) and result.get("message") in _HOSPITAL_MESSAGES:
+        result = {**result, "message": multilang.msg(_HOSPITAL_MESSAGES[result["message"]], lang)}
+    return result

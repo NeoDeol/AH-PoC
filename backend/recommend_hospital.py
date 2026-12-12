@@ -3,6 +3,7 @@ from .recommend_dept import recommend_dept
 from .hospital import (
     find_hospitals,
     find_emergency,
+    find_emergency_by_region,
     coord_to_region,
     haversine,
 )
@@ -119,6 +120,30 @@ def _nearest(hospitals, lat, lon, top_k, department=None):
     return with_distance[:top_k]
 
 
+def _by_name(hospitals, top_k, department=None):
+    """
+    좌표가 없을 때(지역 직접 선택)의 정렬: 진료과 적합도(_relevance)가 높은 곳 먼저, 같은 적합도 안에서는 이름 가나다순.
+    거리는 계산하지 않는다(distance_km=None). 상호명에 다른 진료과만 있는 곳은 거리순과 같은 이유로 뺀다.
+    """
+    ranked = []
+    for h in hospitals:
+        r = _relevance(h, department) if department else 0
+        if r == 2:
+            continue
+        ranked.append((r, h.get("name") or "", {**h, "distance_km": None}))
+    ranked.sort(key=lambda x: (x[0], x[1]))
+    return [h for _, _, h in ranked[:top_k]]
+
+
+def _clean_region(region):
+    """{"sido", "sigungu"} 문자열만 남긴다. 시·도가 없으면 None."""
+    if not isinstance(region, dict):
+        return None
+    sido = str(region.get("sido") or "").strip()
+    sigungu = str(region.get("sigungu") or "").strip()
+    return {"sido": sido, "sigungu": sigungu} if sido else None
+
+
 def _search_by_region(dept_code, region):
     """
     지역 + 진료과로 병원을 검색한다.
@@ -160,7 +185,7 @@ def recommend(question, lat=None, lon=None, top_k=5):
     return find_nearby(dept, lat, lon, top_k)
 
 
-def find_nearby(dept, lat=None, lon=None, top_k=5):
+def find_nearby(dept, lat=None, lon=None, top_k=5, region=None):
     """
     이미 추천된 진료과 정보로 근처 병원(또는 응급의료기관)을 찾는다.
 
@@ -172,16 +197,20 @@ def find_nearby(dept, lat=None, lon=None, top_k=5):
             {"department", "dept_code", "reason", "needs_emergency"}
         lat, lon (float | None): 사용자 위치
         top_k (int): 반환할 병원 수
+        region (dict | None): 위치 대신 사용자가 고른 지역 {"sido", "sigungu"}.
+            좌표가 있으면 쓰지 않는다. 선택한 지역은 저장하지 않는다.
 
     Returns:
         dict:
             department, dept_code, reason, needs_emergency: 입력한 진료과 정보
             type: "emergency" | "general"
-            region: 사용자 행정구역 (일반 검색 시)
+            region: 사용자 행정구역 (일반 검색 시) 또는 사용자가 고른 지역
             hospitals: [{"name", "addr", "tel", "lat", "lon", "distance_km"}]
             message: 병원 목록이 비었을 때 등 안내 문구
+            sort: "distance"(좌표 기준 거리순) | "name"(지역 선택: 진료과 적합도 → 이름 가나다순). 병원 목록이 있을 때만
     """
     has_location = lat is not None and lon is not None
+    picked = None if has_location else _clean_region(region)
 
     # 응급 상황: 진료과와 무관하게 가까운 응급의료기관 안내
     if dept["needs_emergency"]:
@@ -195,6 +224,11 @@ def find_nearby(dept, lat=None, lon=None, top_k=5):
 
         if has_location:
             result["hospitals"] = find_emergency(lat, lon, num_rows=top_k)
+            result["sort"] = "distance"
+        elif picked:
+            result["region"] = picked
+            result["hospitals"] = find_emergency_by_region(picked, num_rows=top_k)
+            result["sort"] = "name"
 
         return result
 
@@ -206,12 +240,22 @@ def find_nearby(dept, lat=None, lon=None, top_k=5):
         "message": None
     }
 
-    if not has_location:
+    if not has_location and not picked:
         result["message"] = "위치 정보가 없어 근처 병원을 찾을 수 없습니다."
         return result
 
     if dept["department"] == "판단 보류" or not dept["dept_code"]:
         result["message"] = "증상만으로 진료과를 정하기 어려워 병원 검색을 생략했습니다."
+        return result
+
+    if picked:
+        # 지역 직접 선택: 좌표가 없으므로 거리순 대신 진료과 적합도 → 이름 가나다순
+        result["region"] = picked
+        hospitals = _search_by_region(dept["dept_code"], picked)
+        result["hospitals"] = _by_name(hospitals, top_k, dept["department"])
+        result["sort"] = "name"
+        if not result["hospitals"]:
+            result["message"] = "선택한 지역에서 해당 진료과 병원을 찾지 못했습니다."
         return result
 
     region = coord_to_region(lat, lon)
@@ -223,6 +267,7 @@ def find_nearby(dept, lat=None, lon=None, top_k=5):
 
     hospitals = _search_by_region(dept["dept_code"], region)
     result["hospitals"] = _nearest(hospitals, lat, lon, top_k, dept["department"])
+    result["sort"] = "distance"
 
     if not result["hospitals"]:
         result["message"] = "근처에서 해당 진료과 병원을 찾지 못했습니다."

@@ -1644,7 +1644,9 @@ def cmd_gate_llm(a):
     texts, meta = search._load_chunks(os.path.join(a.data_dir, "chunks.jsonl.gz"))
 
     def own_chunks(q):
-        return [{"text": texts[i], "src": meta["src"][i]} for i in feats[sha1(q)]["ids"][:K_MAIN]]
+        # ds·c_id도 넘겨 서비스와 같은 근거 유형 표시(증례 라벨)로 프롬프트를 만든다 (평가 보완 2026-12-12)
+        return [{"text": texts[i], "src": meta["src"][i], "ds": meta["ds"][i], "c_id": meta["c_id"][i]}
+                for i in feats[sha1(q)]["ids"][:K_MAIN]]
 
     def mx(q):
         return max(feats[sha1(q)]["cos"][:K_MAIN])
@@ -1691,7 +1693,8 @@ def cmd_gate_llm(a):
             done += 1
             try:
                 prompt = f"[자료]\n{gen._format_chunks(c['chunks'])}\n\n[질문]\n{c['q']}"
-                text = _with_rate_limit_retry(lambda: gen._call(prompt, gen.SYS_RAG, retries=2))
+                system = gen.rag_system() if hasattr(gen, "rag_system") else gen.SYS_RAG  # 서비스와 같은 답변 프롬프트
+                text = _with_rate_limit_retry(lambda: gen._call(prompt, system, retries=2))
             except DailyLimit:
                 _log("Gemini 일일 한도 초과 → 중단 (재개 가능)")
                 break
