@@ -88,6 +88,19 @@ SYS_RAG = f"""당신은 일반인에게 의학 정보를 설명하는 도우미�
 8. 질문과 직접 관련 없는 자료 내용은 답에 넣지 않습니다.
 9. 5문장 이내로 쉽게 답합니다."""
 
+# 증례 일반화 방지 (2026-12-12 최종 수정 1단계). CASE_AWARE가 True면 SYS_RAG 끝에 붙고,
+# _format_chunks가 자료 머리에 근거 유형을 적는다 (예: "[2] (출처: KJM · 증례 보고)").
+# 위 1~9번 규칙과 응급 규칙(10번)·언어 규칙의 문구는 바꾸지 않는다 (번호를 매기지 않은 별도 묶음).
+SYS_CASE_RULE = """
+[근거 유형] 각 자료 머리의 출처 옆에 근거 유형(예: 가이드라인, 교과서, 학술지 원저, 증례 보고)이 적혀 있습니다.
+- "증례 보고" 자료에서 나온 내용은 "~한 사례가 보고되었습니다"처럼 개별 사례로만 서술합니다.
+- 증례 보고만으로 일반적인 경향, 빈도, 원인을 말하지 않습니다.
+- 증례 보고가 아닌 자료로 확인되는 내용이 없어 증례 보고만으로 답할 때는, 일반적인 근거가 부족하다는 점을 함께 밝힙니다.
+- 근거 유형 표시는 답변에 옮겨 적지 않습니다. 자료 번호 [1], [2]만 붙입니다."""
+
+# False로 두면 수정 전(근거 유형 표시·증례 규칙 없음)과 같다. 수정 전후 비교·되돌리기용
+CASE_AWARE = True
+
 # 응급 의심 질문(answer(emergency=True))일 때만 SYS_RAG 뒤에 붙는 규칙
 SYS_EMERGENCY_RULE = """
 10. 사용자의 증상은 응급일 수 있습니다. "경과를 지켜보세요", "지켜봐도 됩니다", "집에서 쉬세요"처럼 대기·관찰을 권하는 표현과 응급이 아니라는 단정은 쓰지 않고, 즉시 119 또는 응급실 이용을 권합니다."""
@@ -342,11 +355,35 @@ def _call(prompt, system, retries=3, json_mode=False):
             time.sleep(wait)
 
 
-def _format_chunks(chunks, max_chars=1500):
+def _evidence_label(chunk):
+    """청크의 근거 유형 이름 (backend.evidence와 같은 판정). 증례 라벨 파일이 없으면 학술지는 '학술지 원저'.
+    backend 패키지를 쓸 수 없는 환경(이 파일만 복사한 경우 등)에서도 오류 없이 동작하게 한다."""
+    try:
+        from backend.evidence import evidence_label
+
+        return evidence_label(chunk)[1]
+    except Exception:  # noqa: BLE001 — 표시용이므로 판정 실패가 답변을 막지 않게
+        return "학술지 원저" if chunk.get("src") in ("KJM", "KJG", "KSEM", "PEMJ", "CPHO") else "일반 의료정보"
+
+
+def _format_chunks(chunks, max_chars=1500, with_type=None):
+    """[자료] 목록. with_type(기본: CASE_AWARE)이면 출처 옆에 근거 유형을 적는다: "[2] (출처: KJM · 증례 보고)" """
+    if with_type is None:
+        with_type = CASE_AWARE
+
+    def head(c):
+        src = c.get("src", "")
+        return f"출처: {src} · {_evidence_label(c)}" if with_type else f"출처: {src}"
+
     return "\n\n".join(
-        f"[{n}] (출처: {c['src']})\n{c['text'][:max_chars]}"
+        f"[{n}] ({head(c)})\n{c['text'][:max_chars]}"
         for n, c in enumerate(chunks, 1)
     )
+
+
+def rag_system(emergency=False, lang_rule=""):
+    """답변 시스템 프롬프트: SYS_RAG (+ 증례 규칙) (+ 응급 규칙) (+ 언어 규칙)"""
+    return SYS_RAG + (SYS_CASE_RULE if CASE_AWARE else "") + (SYS_EMERGENCY_RULE if emergency else "") + lang_rule
 
 
 # ---------------------------------------------------------------------------
@@ -644,7 +681,7 @@ def answer(question, mode="rag", k=K, emergency=False, lang=None):
 
     # ③ 답변 (근거 부족이면 Gemini가 INSUFFICIENT로 보류 — SYS_RAG 규칙 3. 추가 호출 없음)
     prompt = f"[자료]\n{_format_chunks(chunks)}\n\n[질문]\n{question}"
-    text = _call(prompt, SYS_RAG + (SYS_EMERGENCY_RULE if emergency else "") + lang_rule)
+    text = _call(prompt, rag_system(emergency, lang_rule))
     if is_insufficient(text):
         return _abstain("no_evidence", sources, top, queries, "gemini insufficient", lang=lang)
 
@@ -710,7 +747,8 @@ def answer_mcq(question, mode="rag", k=K):
             return None, "", None, "not_answerable"
         if top < MIN_SCORE:
             return None, "", top, "low_score"
-        prompt = f"[자료]\n{_format_chunks(chunks, 1000)}\n\n[문제]\n{question}"
+        # 객관식 평가 프롬프트(SYS_MCQ)에는 증례 규칙이 없으므로 근거 유형 표시도 붙이지 않는다 (예전 입력 그대로)
+        prompt = f"[자료]\n{_format_chunks(chunks, 1000, with_type=False)}\n\n[문제]\n{question}"
     else:
         prompt = f"[문제]\n{question}"
     raw = _call(prompt, SYS_MCQ)

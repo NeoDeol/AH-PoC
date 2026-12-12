@@ -1691,7 +1691,8 @@ def cmd_gate_llm(a):
             done += 1
             try:
                 prompt = f"[자료]\n{gen._format_chunks(c['chunks'])}\n\n[질문]\n{c['q']}"
-                text = _with_rate_limit_retry(lambda: gen._call(prompt, gen.SYS_RAG, retries=2))
+                system = gen.rag_system() if hasattr(gen, "rag_system") else gen.SYS_RAG  # 서비스와 같은 답변 프롬프트
+                text = _with_rate_limit_retry(lambda: gen._call(prompt, system, retries=2))
             except DailyLimit:
                 _log("Gemini 일일 한도 초과 → 중단 (재개 가능)")
                 break

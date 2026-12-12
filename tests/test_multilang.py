@@ -196,11 +196,16 @@ class GenerateBase(unittest.TestCase):
 
 class GenerateLanguage(GenerateBase):
     def test_korean_prompt_unchanged(self):
+        # 한국어 질문: SYS_RAG + 증례 규칙(2026-12-12 최종 수정 1단계, 의도한 변경)만. 언어 규칙은 붙지 않는다
         self.replies = ["ko: 두통 원인\nen: headache causes", "두통은 [1]"]
         out = generate.answer("머리가 아파요")
         self.assertFalse(out["insufficient"])
         rag_system = self.calls[-1][1]
-        self.assertEqual(rag_system, generate.SYS_RAG)
+        self.assertEqual(rag_system, generate.SYS_RAG + generate.SYS_CASE_RULE)
+        with mock.patch.object(generate, "CASE_AWARE", False):  # 끄면 예전 프롬프트 그대로
+            self.replies = ["ko: 두통 원인\nen: headache causes", "두통은 [1]"]
+            generate.answer("머리가 아파요")
+            self.assertEqual(self.calls[-1][1], generate.SYS_RAG)
 
     def test_other_language_adds_rule(self):
         for lang in ("en", "zh", "ja"):
