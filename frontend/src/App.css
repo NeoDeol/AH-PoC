@@ -367,6 +367,65 @@ body {
   color: inherit;
 }
 
+/* 첫 접속 언어 선택 화면 */
+.lang-picker {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 24px 20px;
+}
+
+/* 가운데 정렬. 높이가 모자라면 위에서부터 스크롤된다 */
+.lang-picker::before,
+.lang-picker::after {
+  content: '';
+  margin: auto;
+}
+
+.lang-picker-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0 0 24px;
+  font: inherit;
+  font-size: 16px;
+  letter-spacing: normal;
+  text-align: center;
+  color: #333;
+}
+
+.lang-picker-buttons {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  width: 100%;
+  max-width: 400px;
+}
+
+.lang-picker-buttons button {
+  min-height: 60px;
+  padding: 10px;
+  border: 1px solid #5478c4;
+  border-radius: 12px;
+  background: #fff;
+  color: #374862;
+  font: inherit;
+  font-size: 18px;
+  font-weight: bold;
+  cursor: pointer;
+}
+
+.lang-picker-buttons button:hover {
+  background: #eef4ff;
+}
+
+.lang-picker-buttons button:focus-visible {
+  outline: 3px solid #5478c4;
+  outline-offset: 2px;
+}
+
 /* 다국어: 같은 한자라도 언어마다 글자 모양이 달라서(예: 骨·直) 언어별로 그 지역 글꼴을 먼저 쓴다.
    화면 언어(<html lang>)와, 서버가 알려 준 답변 언어(말풍선의 lang 속성) 모두에 적용된다 */
 html:lang(zh) body,

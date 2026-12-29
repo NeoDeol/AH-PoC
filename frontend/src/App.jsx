@@ -22,7 +22,7 @@ import {
   regionDisplay,
 } from './chatHelper';
 import { smallTalkReply } from './smallTalk';
-import { t, LANGUAGES, initialLang, saveLang, normalizeLang } from './i18n/index.js';
+import { t, LANGUAGES, initialLang, saveLang, normalizeLang, hasChosenLang, markLangChosen } from './i18n/index.js';
 
 const USE_MOCK = import.meta.env.VITE_USE_MOCK === 'true';
 
@@ -86,6 +86,8 @@ const getUserLocation = (lang) =>
 function App() {
   // 화면 언어: 저장해 둔 선택 → 브라우저 언어 → 한국어
   const [lang, setLang] = useState(() => initialLang());
+  // 첫 접속이면 채팅 대신 언어 선택 화면을 보여 준다. 고른 뒤에는 설정에서 바꾼다
+  const [langChosen, setLangChosen] = useState(() => hasChosenLang());
 
   // 상태 관리 (첫 인사는 언어를 바꾸면 따라 바뀌도록 문구 키로 둔다)
   const [messages, setMessages] = useState([
@@ -134,6 +136,12 @@ function App() {
       document.body.classList.remove('dark-mode');
     }
   }, [isDarkMode]);
+
+  const chooseLang = (code) => {
+    setLang(code);
+    markLangChosen();
+    setLangChosen(true);
+  };
 
   // 메시지 전송 핸들러
   const handleSendMessage = async (e) => {
@@ -457,6 +465,35 @@ function App() {
         dangerouslySetInnerHTML={renderMarkdown(n.text)}
       />
     ));
+
+  if (!langChosen) {
+    return (
+      <div className="chat-container">
+        <div className="chat-header">
+          <img src={ahPocLogo} alt={t('app.logoAlt', lang)} className="ahpoc_logo" />
+          <h1>AH-PoChat</h1>
+        </div>
+        <main className="lang-picker">
+          {/* 아직 어떤 언어를 읽는지 모르므로 안내를 모든 언어로 보여 준다 */}
+          <h2 id="lang-picker-title" className="lang-picker-title">
+            {LANGUAGES.map((l) => (
+              <span key={l.code} lang={l.code}>
+                {t('langPicker.title', l.code)}
+              </span>
+            ))}
+          </h2>
+          <div className="lang-picker-buttons" role="group" aria-labelledby="lang-picker-title">
+            {LANGUAGES.map((l) => (
+              <button key={l.code} type="button" lang={l.code} onClick={() => chooseLang(l.code)}>
+                {l.native}
+              </button>
+            ))}
+          </div>
+        </main>
+        <p className="medical-disclaimer">{t('app.disclaimer', lang)}</p>
+      </div>
+    );
+  }
 
   return (
     <div className={`chat-container ${isDarkMode ? 'dark' : ''}`}>

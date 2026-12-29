@@ -15,6 +15,7 @@
   "settings.darkMode": "深色模式",
   "settings.fontSize": "字体大小（{size}px）",
   "settings.language": "语言",
+  "langPicker.title": "请选择语言",
   "sources.title": "参考依据",
   "sources.noText": "没有正文。",
   "sources.unknownSrc": "来源不明",

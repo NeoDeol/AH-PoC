@@ -23,6 +23,7 @@
 | `settings.darkMode` | 다크모드 | Dark mode | 深色模式 | ダークモード | Claude | |
 | `settings.fontSize` | 글자 크기 ({size}px) | Font size ({size}px) | 字体大小（{size}px） | 文字サイズ（{size}px） | Claude | |
 | `settings.language` | 언어 | Language | 语言 | 言語 | Claude | |
+| `langPicker.title` | 사용할 언어를 선택하세요 | Choose your language | 请选择语言 | 言語を選択してください | Claude | |
 | `sources.title` | 참고 근거 | References | 参考依据 | 参考根拠 | Claude | |
 | `sources.noText` | 본문이 없습니다. | No text available. | 没有正文。 | 本文がありません。 | Claude | |
 | `sources.unknownSrc` | 출처 미상 | Unknown source | 来源不明 | 出典不明 | Claude | |

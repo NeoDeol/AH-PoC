@@ -15,6 +15,7 @@
   "settings.darkMode": "Dark mode",
   "settings.fontSize": "Font size ({size}px)",
   "settings.language": "Language",
+  "langPicker.title": "Choose your language",
   "sources.title": "References",
   "sources.noText": "No text available.",
   "sources.unknownSrc": "Unknown source",

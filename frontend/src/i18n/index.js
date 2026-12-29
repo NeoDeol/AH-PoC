@@ -16,6 +16,8 @@ export const LANGUAGES = languageConfig.languages
 const SUPPORTED = new Set(LANGUAGES.map((l) => l.code));
 
 const STORAGE_KEY = 'ahpoc_lang';
+// 사용자가 첫 화면에서 언어를 직접 골랐는지. STORAGE_KEY에는 자동 감지된 언어도 저장되므로 따로 둔다
+const CHOSEN_KEY = 'ahpoc_lang_chosen';
 
 // "zh-TW" → "zh", "en-US" → "en". 지원하지 않으면 null
 export function normalizeLang(code) {
@@ -37,6 +39,23 @@ export function initialLang(nav = typeof navigator !== 'undefined' ? navigator :
 export function saveLang(lang) {
   try {
     safeStorage()?.setItem(STORAGE_KEY, lang);
+  } catch {
+    // 저장소를 못 쓰면 이번 페이지에서만 유지
+  }
+}
+
+// 첫 접속 언어 선택 화면을 건너뛸지. 저장소를 못 쓰면 false (열 때마다 고른다)
+export function hasChosenLang(storage = safeStorage()) {
+  try {
+    return storage?.getItem(CHOSEN_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function markLangChosen(storage = safeStorage()) {
+  try {
+    storage?.setItem(CHOSEN_KEY, '1');
   } catch {
     // 저장소를 못 쓰면 이번 페이지에서만 유지
   }

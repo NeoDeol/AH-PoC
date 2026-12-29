@@ -15,6 +15,7 @@
   "settings.darkMode": "ダークモード",
   "settings.fontSize": "文字サイズ（{size}px）",
   "settings.language": "言語",
+  "langPicker.title": "言語を選択してください",
   "sources.title": "参考根拠",
   "sources.noText": "本文がありません。",
   "sources.unknownSrc": "出典不明",

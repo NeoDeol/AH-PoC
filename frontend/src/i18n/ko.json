@@ -15,6 +15,7 @@
   "settings.darkMode": "다크모드",
   "settings.fontSize": "글자 크기 ({size}px)",
   "settings.language": "언어",
+  "langPicker.title": "사용할 언어를 선택하세요",
   "sources.title": "참고 근거",
   "sources.noText": "본문이 없습니다.",
   "sources.unknownSrc": "출처 미상",
