@@ -35,7 +35,9 @@
 - **수치·약물명 원문 대조** (`factcheck.py`): 답변 문장마다 인용한 근거와 대조해, 근거에 없는 수치·약물명이 있는 문장은 내보내지 않습니다. 뺀 문장 수는 응답의 `omitted`로 알리고, 근거를 인용한 문장이 남지 않으면 답변을 보류합니다. 끄려면 `generate.FACT_CHECK = False`.
 - **개인 검사 수치**: 정상·비정상을 확정하지 않도록 답변 프롬프트(`SYS_LAB_RULE`)와 진료과 추천 프롬프트에 규칙이 있습니다.
 - **복수 진료과**: 진료과가 명확하면 1개, 여러 진료과가 가능하면 관련성 순으로 최대 3개를 `hospital.departments`에 담습니다. 기존 `hospital.department`는 그중 첫 번째입니다. 응급이면 응급의학과 하나, 판단이 어려우면 "판단 보류"입니다.
-- 테스트: `pip install pytest` 후 `python -m pytest tests/test_factcheck.py tests/test_multi_dept.py` (환경변수 `GEMINI_API_KEY`가 필요하지만 아무 값이나 됩니다. Gemini 호출 없음).
+- **답변 언어**: 화면에서 고른 언어가 아니라 **질문을 쓴 언어**로 답합니다. 한자만 있는 짧은 질문처럼 애매할 때만 화면 언어를 따릅니다.
+- **직전 답변 번역** (`backend/translate.py`): "한국어로 해석해줘", "Translate that into English"처럼 말하면 검색을 다시 하지 않고 직전 답변·진료과 이유·응급 안내를 그 언어로 옮깁니다(`intent: "translate"`). 근거 번호는 그대로이고, 옮기면서 수치·약물명이 달라진 문장은 뺍니다. 한국어·영어·중국어·일본어만 됩니다. 요청 문장은 규칙으로 알아내며(`multilang/translate_request.py`), "혈액검사 결과 해석해줘"처럼 다른 내용이 섞이면 일반 질문으로 처리합니다.
+- 테스트: `pip install pytest` 후 `python -m pytest tests/test_factcheck.py tests/test_multi_dept.py tests/test_translate_reply.py` (환경변수 `GEMINI_API_KEY`가 필요하지만 아무 값이나 됩니다. Gemini 호출 없음).
 
 ## 응급 판정
 

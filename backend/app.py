@@ -69,6 +69,8 @@ import generate
 import multilang
 import search
 
+from multilang import translate_request
+
 from . import emergency
 from .evidence import attach_evidence, case_label_count, default_case_labels_path, load_case_labels
 
@@ -355,6 +357,92 @@ def _mark_mental(key):
                 del _mental_at[k]
 
 
+# "한국어로 해석해줘" 처리용: 직전 응답(본문·근거·진료과·응급 판정)을 대화 기록과 같은 키·기간으로 메모리에만 둔다. 사용자 입력은 넣지 않는다.
+# 번역한 턴은 여기에도 대화 기록에도 남기지 않는다 → 이어서 "영어로도"라고 하면 번역본이 아니라 처음 답변을 옮긴다.
+_last_replies = {}  # key → {"at", "text", "lang", "sources", "insufficient", "omitted", "hospital", "assessment"}
+_last_lock = threading.Lock()
+MSG_TRANSLATE_NONE = "번역할 이전 답변이 없어요. 먼저 궁금한 증상이나 질병에 대해 물어봐 주세요."
+MSG_TRANSLATE_FAILED = "답변을 번역하지 못했습니다. 잠시 후 다시 시도해 주세요."
+
+
+def _remember_reply(key, lang, assessment, text="", sources=(), insufficient=False, omitted=0, hospital=None):
+    now = time.monotonic()
+    with _last_lock:
+        _sweep_expired(_last_replies, now)
+        _last_replies[key] = {"at": now, "text": text, "lang": lang, "sources": list(sources), "insufficient": insufficient,
+                              "omitted": omitted, "hospital": hospital, "assessment": assessment}
+        if len(_last_replies) > HISTORY_MAX_CLIENTS:
+            for k in sorted(_last_replies, key=lambda k: _last_replies[k]["at"])[: len(_last_replies) - HISTORY_MAX_CLIENTS]:
+                del _last_replies[k]
+
+
+def _last_reply(key):
+    now = time.monotonic()
+    with _last_lock:
+        _sweep_expired(_last_replies, now)
+        return _last_replies.get(key)
+
+
+def _translate_reply(last, target):
+    """직전 응답을 target 언어로 → {"answer", "sources", "insufficient", "omitted", "hospital"}. 실패하면 예외."""
+    from .translate import translate
+
+    out = {k: last[k] for k in ("sources", "insufficient", "omitted", "hospital")}
+    text, hospital, src = last["text"], last["hospital"], last["lang"]
+    if target == src:
+        return {"answer": text, **out}
+    # 보류·오류 같은 고정 문구는 이미 있는 번역을 쓴다
+    fixed = next((m for m in multilang.MESSAGES.values() if text and m.get(src) == text), None)
+    if emergency.E1 in last["assessment"].flags and hospital:
+        hospital = emergency.fixed_emergency_hospital(**_lang_kw(target))
+        reasons = []
+    else:
+        reasons = [r for r in dict.fromkeys(
+            [(hospital or {}).get("reason")] + [d.get("reason") for d in (hospital or {}).get("departments") or []]) if r]
+    texts = ([text] if text and not fixed else []) + reasons
+    done, removed = {}, 0
+    if texts:
+        translated, removed = translate(texts, target, [s.get("text") or "" for s in last["sources"]])
+        done = dict(zip(texts, translated))
+    if reasons:
+        hospital = {**hospital, "reason": done.get(hospital.get("reason"), "")}
+        if hospital.get("departments"):
+            hospital["departments"] = [{**d, "reason": done.get(d.get("reason"), "")} for d in hospital["departments"]]
+    answer = fixed[target] if fixed else _scrub(done.get(text, ""), "translation")
+    return {**out, "answer": answer, "omitted": last["omitted"] + removed, "hospital": _scrub_hospital(hospital)}
+
+
+def _translation_turn(req, key, lang, a_cur, after):
+    """직전 답변을 다른 언어로 보여 달라는 요청이면 응답을, 아니면 None을 돌려준다."""
+    if a_cur.level != emergency.NONE:  # 응급 표현이 있으면 번역 요청으로 보지 않는다
+        return None
+    ask = translate_request.parse(req.message)
+    if ask is None:
+        return None
+    last = _last_reply(key)
+    if last is None:
+        if not ask.lang:
+            return None
+        return {"answer": _msg("translate.none", ask.lang, MSG_TRANSLATE_NONE), "insufficient": False, "sources": [],
+                "hospital": None, "intent": "translate", "emergency": _emergency_field(a_cur, ask.lang), **_lang_kw(ask.lang)}
+    target = translate_request.target(ask, last["lang"], lang, multilang.normalize(req.lang))
+    if target is None:
+        return None
+    logger.info("intent=translate from=%s to=%s", last["lang"], target)
+    a = emergency.merge(last["assessment"], a_cur)  # 직전 응답의 응급 안내도 그 언어로 다시 보여 준다
+    emerg = _emergency_field(a, target)
+    if emerg is not None and (after or emergency.E1_MENTAL in a.flags):
+        emerg["mental_session"] = True
+    try:
+        out = _pool.submit(_translate_reply, last, target).result(timeout=ANSWER_TIMEOUT)
+    except Exception as e:  # 시간 초과 포함
+        _log_error("번역 실패", e)
+        out = {"answer": _msg("translate.failed", target, MSG_TRANSLATE_FAILED), "insufficient": False, "sources": [], "hospital": None}
+    omitted = out.pop("omitted", 0)
+    return {**out, "answer": _with_notices(a, out["answer"], target), "intent": "translate", "emergency": emerg,
+            **({"omitted": omitted} if omitted else {}), **_lang_kw(target)}
+
+
 PREV_MAX_CHARS = 500  # 응급 판정에 이어 붙이는 직전 사용자 메시지의 최대 길이 (뒤쪽을 쓴다)
 
 
@@ -526,6 +614,7 @@ def chat(req: ChatRequest, request: Request):
         emerg = _emergency_field(a, lang)
         emerg["mental_session"] = True  # 프론트: 이 세션 동안 상담 번호를 작은 고정 안내로 남긴다
         _mark_mental(key)  # 시각만 갱신한다 (원문은 저장하지 않는다)
+        _remember_reply(key, lang, a, hospital=emergency.fixed_emergency_hospital(**_lang_kw(lang)) if emergency.E1 in a.flags else None)
         return {
             "answer": _with_notices(a, "", lang),
             "insufficient": False,
@@ -535,6 +624,11 @@ def chat(req: ChatRequest, request: Request):
             "emergency": emerg,
             **_lang_kw(lang),  # 한국어가 아니면 "lang": en | zh | ja
         }
+
+    # "한국어로 해석해줘"처럼 직전 답변을 다른 언어로 보여 달라는 요청: 검색·답변 생성 없이 그 답변을 옮긴다
+    translated = _translation_turn(req, key, lang, a_cur, after)
+    if translated is not None:
+        return translated
 
     # ② 의도 분류
     r = _route(req.message, history, lang)
@@ -559,6 +653,7 @@ def chat(req: ChatRequest, request: Request):
         if after:  # 위기 직후 세션: 잡담·무관(off_topic) 모두 고정 문구 ("그냥 해 본 말이에요"가 off_topic 거절 문구를 받지 않게)
             reply = _msg("smalltalk.after_mental", lang, MSG_AFTER_MENTAL)
         _remember(key, req.message, reply)
+        _remember_reply(key, lang, a, reply)
         return {
             "answer": _with_notices(a, reply, lang),
             "insufficient": False,
@@ -621,6 +716,7 @@ def chat(req: ChatRequest, request: Request):
     # 대화 기억: 후속 질문은 다시 쓴 질문을 남겨야 다음 후속 질문도 주제를 따라간다.
     # 오류 안내는 대화 내용이 아니므로 답변으로 남기지 않는다. (안내 문구는 본문이 아니므로 기억하지 않는다)
     _remember(key, query, body if ok else None)
+    _remember_reply(key, lang, a, body, out["sources"], out["insufficient"], out.get("omitted", 0), hospital)
 
     return {
         "answer": _with_notices(a, body, lang),

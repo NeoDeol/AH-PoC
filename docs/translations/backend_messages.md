@@ -24,3 +24,5 @@
 | `hospital.dept_undecided` | 증상만으로 진료과를 정하기 어려워 병원 검색을 생략했습니다. | We skipped the hospital search because the department could not be determined from the symptoms alone. | 仅凭症状难以确定就诊科室，因此未进行医院搜索。 | 症状だけでは診療科を決めにくいため、病院検索を省略しました。 | Claude | |
 | `hospital.no_region` | 현재 위치의 행정구역을 확인할 수 없습니다. | We couldn't identify the administrative region of your current location. | 无法确认当前位置所属的行政区。 | 現在地の行政区域を確認できません。 | Claude | |
 | `hospital.none_found` | 근처에서 해당 진료과 병원을 찾지 못했습니다. | No hospitals with this department were found nearby. | 附近未找到该科室的医院。 | 近くに該当する診療科の病院が見つかりませんでした。 | Claude | |
+| `translate.none` | 번역할 이전 답변이 없어요. 먼저 궁금한 증상이나 질병에 대해 물어봐 주세요. | There is no previous answer to translate. Please ask about a symptom or disease first. | 没有可翻译的上一条回答。请先询问症状或疾病方面的问题。 | 翻訳できる直前の回答がありません。まず気になる症状や病気についてお尋ねください。 | Claude (2026-12-30 번역 요청) | |
+| `translate.failed` | 답변을 번역하지 못했습니다. 잠시 후 다시 시도해 주세요. | The answer could not be translated. Please try again in a moment. | 未能翻译回答。请稍后重试。 | 回答を翻訳できませんでした。しばらくしてから再度お試しください。 | Claude (2026-12-30 번역 요청) | |

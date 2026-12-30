@@ -181,9 +181,11 @@ function App() {
       const data = await response.json();
 
       const insufficient = Boolean(data.insufficient);
+      // 이전 답변을 번역한 말풍선은 진료과·근거 안내 문구도 번역한 언어로 보여 준다
+      const bubbleLang = data.intent === 'translate' ? normalizeLang(data.lang) || 'ko' : lang;
       // 목업 모드: 답변·근거·진료과 모두 Gemini가 만든 예시라는 안내를 붙인다
       const deptText =
-        formatDeptRecommendation(data.hospital, lang) + (USE_MOCK ? t('app.mockNotice', lang) : '');
+        formatDeptRecommendation(data.hospital, bubbleLang) + (USE_MOCK ? t('app.mockNotice', lang) : '');
       // 응급 안내는 본문과 따로 그린다 (E1·E1_MENTAL·E2는 앞, MENTAL_INFO는 뒤)
       const { before: noticesBefore, after: noticesAfterAll } = splitNotices(data.emergency);
       // 위기 판정 이후에는 상담 번호를 입력창 위 고정 안내로 보여 주고, 말풍선의 같은 안내는 뺀다.
@@ -207,9 +209,10 @@ function App() {
           // 답변·안내 문구의 언어 (서버가 한국어일 때는 lang을 보내지 않는다)
           contentLang: normalizeLang(data.lang) || 'ko',
           tailText,
+          uiLang: data.intent === 'translate' ? bubbleLang : null,
           noticesBefore,
           noticesAfter,
-          sources: showAnswer ? citedSourceList(insufficient, data.sources, lang) : [],
+          sources: showAnswer ? citedSourceList(insufficient, data.sources, bubbleLang) : [],
           openSource: null, // 펼친 근거 번호 (없으면 null)
           // 원문과 맞지 않는 수치·약물명이 있어 서버가 뺀 문장 수
           omitted: showAnswer ? data.omitted || 0 : 0,
@@ -422,21 +425,21 @@ function App() {
     const { confirmed, cases } = splitSourceGroups(list);
     return (
       <div className="sources">
-        <div className="sources-title">{t('sources.title', lang)}</div>
+        <div className="sources-title">{t('sources.title', msg.uiLang || lang)}</div>
         {cases.length === 0 ? (
           renderSourceButtons(msg, confirmed)
         ) : (
           <>
             {confirmed.length > 0 && (
               <div className="source-group source-group-confirmed">
-                <div className="source-group-title">{t('sources.confirmedTitle', lang)}</div>
+                <div className="source-group-title">{t('sources.confirmedTitle', msg.uiLang || lang)}</div>
                 {renderSourceButtons(msg, confirmed)}
               </div>
             )}
             <div className="source-group source-group-case">
-              <div className="source-group-title">{t('sources.caseTitle', lang)}</div>
+              <div className="source-group-title">{t('sources.caseTitle', msg.uiLang || lang)}</div>
               {renderSourceButtons(msg, cases)}
-              <p className="source-case-notice" role="note">{t('sources.caseNotice', lang)}</p>
+              <p className="source-case-notice" role="note">{t('sources.caseNotice', msg.uiLang || lang)}</p>
             </div>
           </>
         )}
@@ -612,7 +615,7 @@ function App() {
                         />
                       )}
                       {msg.omitted > 0 && (
-                        <p className="omitted-note" role="note">{t('app.omitted', lang, { count: msg.omitted })}</p>
+                        <p className="omitted-note" role="note">{t('app.omitted', msg.uiLang || lang, { count: msg.omitted })}</p>
                       )}
                       {renderSources(msg)}
                       {(msg.tailText || '').trim() && (
@@ -634,10 +637,10 @@ function App() {
                           disabled={isTyping}
                         >
                           {dept.needs_emergency
-                            ? t('offer.emergency', lang)
+                            ? t('offer.emergency', msg.uiLang || lang)
                             : msg.multiDept
-                              ? t('offer.dept', lang, { dept: deptName(dept.department, lang) })
-                              : t('offer.yes', lang)}
+                              ? t('offer.dept', msg.uiLang || lang, { dept: deptName(dept.department, msg.uiLang || lang) })
+                              : t('offer.yes', msg.uiLang || lang)}
                         </button>
                       ))}
                       <button
@@ -645,7 +648,7 @@ function App() {
                         onClick={() => handleHospitalOffer(msg.id, msg.hospitalOffers, null)}
                         disabled={isTyping}
                       >
-                        {t('offer.no', lang)}
+                        {t('offer.no', msg.uiLang || lang)}
                       </button>
                     </div>
                   )}

@@ -117,6 +117,8 @@ class Messages(unittest.TestCase):
         "app.answer_timeout": app_mod.MSG_ANSWER_TIMEOUT,
         "smalltalk.after_mental": app_mod.MSG_AFTER_MENTAL,
         "app.hospital_failed": "병원 정보를 가져오지 못했습니다. 잠시 후 다시 시도해 주세요.",
+        "translate.none": app_mod.MSG_TRANSLATE_NONE,
+        "translate.failed": app_mod.MSG_TRANSLATE_FAILED,
         "emergency.E1": em.NOTICE_E1,
         "emergency.E2": em.NOTICE_E2,
         "emergency.E1_MENTAL": em.NOTICE_E1_MENTAL,
