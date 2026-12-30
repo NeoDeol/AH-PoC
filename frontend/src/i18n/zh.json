@@ -8,6 +8,7 @@
   "app.send": "发送",
   "app.disclaimer": "本服务不能代替医疗诊断，急症提示仅供参考。如对症状有担忧，请咨询医务人员；情况危急时请拨打119。",
   "app.mockNotice": "\n\n_（回答、参考依据和推荐科室均为 Gemini 生成的示例数据，并非真实检索结果。）_",
+  "app.omitted": "因数值或药物名称无法在原文中确认，已删除{count}句。",
   "app.errorChat": "加载回答时出错（{error}）。",
   "settings.open": "打开设置",
   "settings.close": "关闭设置",

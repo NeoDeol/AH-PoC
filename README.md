@@ -32,9 +32,10 @@
 
 ## 답변 안전장치와 진료과 추천
 
+- **수치·약물명 원문 대조** (`factcheck.py`): 답변 문장마다 인용한 근거와 대조해, 근거에 없는 수치·약물명이 있는 문장은 내보내지 않습니다. 뺀 문장 수는 응답의 `omitted`로 알리고, 근거를 인용한 문장이 남지 않으면 답변을 보류합니다. 끄려면 `generate.FACT_CHECK = False`.
 - **개인 검사 수치**: 정상·비정상을 확정하지 않도록 답변 프롬프트(`SYS_LAB_RULE`)와 진료과 추천 프롬프트에 규칙이 있습니다.
 - **복수 진료과**: 진료과가 명확하면 1개, 여러 진료과가 가능하면 관련성 순으로 최대 3개를 `hospital.departments`에 담습니다. 기존 `hospital.department`는 그중 첫 번째입니다. 응급이면 응급의학과 하나, 판단이 어려우면 "판단 보류"입니다.
-- 테스트: `pip install pytest` 후 `python -m pytest tests/test_multi_dept.py` (환경변수 `GEMINI_API_KEY`가 필요하지만 아무 값이나 됩니다. Gemini 호출 없음).
+- 테스트: `pip install pytest` 후 `python -m pytest tests/test_factcheck.py tests/test_multi_dept.py` (환경변수 `GEMINI_API_KEY`가 필요하지만 아무 값이나 됩니다. Gemini 호출 없음).
 
 ## 응급 판정
 

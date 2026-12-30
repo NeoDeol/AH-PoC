@@ -6,6 +6,7 @@ AH-PoC  FastAPI 서버 (React ↔ Colab 연결)
     POST /api/chat       → {answer, insufficient, sources, hospital, intent, emergency}
                            sources[i].evidence_group: "confirmed"(T1·T2·T4~T7) | "case"(T3 개별 증례) — 2026-12-12 추가 필드
                            hospital.departments: 추천 진료과 1~3개 [{department, dept_code, reason}] (관련성 순. 첫 번째 = hospital.department)
+                           omitted: 원문과 맞지 않는 수치·약물명이 있어 답변에서 뺀 문장 수 (0이면 필드 없음)
     POST /api/hospitals  → find_nearby() 결과 그대로. 좌표(lat, lon) 대신 region {sido, sigungu}로도 검색 (좌표가 있으면 좌표 우선)
 
 실행 (저장소 루트에서)
@@ -423,6 +424,7 @@ def _answer_part(message, emergency_flag=False, lang=None):
         "answer": result["answer"],
         "insufficient": bool(result["insufficient"]),
         "sources": sources,
+        "omitted": result.get("omitted", 0),  # 원문과 맞지 않아 뺀 문장 수
         "reason": result.get("reason"),  # 보류 이유 (응답에는 내보내지 않고 chat()이 E1 처리에 쓴다)
     }
 
@@ -627,6 +629,7 @@ def chat(req: ChatRequest, request: Request):
         "hospital": hospital,
         "intent": intent,
         "emergency": emerg,
+        **({"omitted": out["omitted"]} if out.get("omitted") else {}),
         **_lang_kw(lang),  # 한국어가 아니면 "lang": en | zh | ja (한국어 응답 모양은 예전 그대로)
     }
 

@@ -588,6 +588,13 @@ input[type="range"]::-moz-range-thumb {
 }
 
 /* 근처 병원 추천 여부 버튼 */
+/* 원문과 맞지 않아 뺀 문장 안내 */
+.omitted-note {
+  margin: 8px 0 0;
+  font-size: 0.85em;
+  opacity: 0.75;
+}
+
 .offer-buttons {
   display: flex;
   flex-wrap: wrap;

@@ -43,6 +43,7 @@ import re
 import threading
 import time
 
+import factcheck
 import multilang
 
 # ---------------------------------------------------------------------------
@@ -107,6 +108,9 @@ SYS_LAB_RULE = """
 - 그 수치가 정상인지 비정상인지, 높은지 낮은지, 어떤 병에 해당하는지 확정하지 않습니다. "정상입니다", "당뇨병 수치입니다"처럼 쓰지 않습니다.
 - 자료에 나온 기준값, 임상적 특징, 검사 사례는 "자료에서는 ~를 기준으로 설명합니다"처럼 참고 정보로만 소개합니다.
 - 개인 수치의 해석은 의료진에게 확인하도록 안내합니다."""
+
+# 답변의 수치·약물명을 인용한 원문과 대조해, 맞지 않는 문장은 내보내지 않는다 (연구계획서 3절, factcheck.py). False면 끔
+FACT_CHECK = True
 
 # 응급 의심 질문(answer(emergency=True))일 때만 SYS_RAG 뒤에 붙는 규칙
 SYS_EMERGENCY_RULE = """
@@ -744,6 +748,17 @@ def answer(question, mode="rag", k=K, emergency=False, lang=None):
     if lang != multilang.DEFAULT and LANG_GUARD:
         text = _lang_guard(text, prompt, rag_system(emergency, lang_rule), lang)
 
+    # ③-2 수치·약물명을 원문과 대조 → 맞지 않는 문장은 뺀다. 근거를 인용한 문장이 남지 않으면 보류
+    omitted = 0
+    if FACT_CHECK:
+        r = factcheck.check(text, [c["text"] for c in chunks], question)
+        omitted = r.removed
+        if omitted:
+            _log(f"원문 대조: {omitted}문장 제외 ({', '.join(r.kinds)})")  # 문장 원문은 남기지 않는다
+            if not r.text or (re.search(r"\[\d", text) and not re.search(r"\[\d", r.text)):
+                return _abstain("no_evidence", sources, top, queries, "factcheck removed all", lang=lang)
+            text = r.text
+
     # [1], [2, 3], [2,3,4] 형식 모두 인식
     cited = {
         int(x)
@@ -758,6 +773,7 @@ def answer(question, mode="rag", k=K, emergency=False, lang=None):
         "insufficient": False,
         "reason": None,
         "top_score": top,
+        "omitted": omitted,  # 원문과 맞지 않아 뺀 문장 수
         "queries": queries,  # 실제로 검색한 검색어 (디버깅용, 화면에는 안 나감)
     }
 

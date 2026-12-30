@@ -212,6 +212,8 @@ function App() {
           noticesAfter,
           sources: showAnswer ? citedSourceList(insufficient, data.sources, lang) : [],
           openSource: null, // 펼친 근거 번호 (없으면 null)
+          // 원문과 맞지 않는 수치·약물명이 있어 서버가 뺀 문장 수
+          omitted: showAnswer ? data.omitted || 0 : 0,
           // 진료과가 정해졌거나 응급이면 병원 검색 버튼을 붙인다 (진료과마다 하나, 누른 버튼은 목록에서 뺀다)
           hospitalOffers: hospitalOptions(data.hospital),
           multiDept: hospitalOptions(data.hospital).length > 1,
@@ -609,6 +611,9 @@ function App() {
                           lang={msg.contentLang}
                           dangerouslySetInnerHTML={renderMarkdown(msgText(msg))}
                         />
+                      )}
+                      {msg.omitted > 0 && (
+                        <p className="omitted-note" role="note">{t('app.omitted', lang, { count: msg.omitted })}</p>
                       )}
                       {renderSources(msg)}
                       {(msg.tailText || '').trim() && (
