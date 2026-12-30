@@ -7,6 +7,8 @@ generate._call 을 같은 재시도 규칙의 계량 버전으로 바꿔 끼운�
   - gemini-3.5-flash-lite : 입력 0.30, 출력 2.50
   - gemini-3.8-flash      : 입력 0.75, 출력 3.75  (2026-12-31까지 할인가, 2027-01-01부터 두 배)
   - gemini-3.1-pro        : 입력 2.00, 출력 12.00 (프롬프트 20만 토큰 이하)
+  - gemini-4-carbon       : 입력 4.00, 출력 20.00
+3.8 Flash(인상 날짜 포함)와 4 Carbon은 2026-12-30에 공식 가격표(ai.google.dev/gemini-api/docs/pricing)에서 확인했다.
 출력 요금에는 thinking 토큰이 포함된다 (usage_metadata.thoughts_token_count).
 """
 
@@ -19,7 +21,9 @@ PRICES = {  # 모델 이름 일부 → (입력, 출력) USD / 100만 토큰. 긴
     "3.8-flash": (0.75, 3.75),
     "3.6-flash": (0.75, 3.75),
     "3.1-pro": (2.00, 12.00),
+    "4-carbon": (4.00, 20.00),
 }
+PRICE_CHANGES = {"3.8-flash": ("2027-01-01", (1.50, 7.50))}  # 이 날짜(이 컴퓨터 시각)부터 새 요금
 RETRY_MARKS = ("429", "500", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "timeout", "timed out", "Timeout")
 
 
@@ -44,7 +48,8 @@ def quota_kind(exc):
 def price_of(model):
     for key in sorted(PRICES, key=len, reverse=True):
         if key in model:
-            return PRICES[key]
+            since, new = PRICE_CHANGES.get(key, (None, None))
+            return new if since and time.strftime("%Y-%m-%d") >= since else PRICES[key]
     return None  # 모르는 모델: 비용은 "?"로 표시한다
 
 
