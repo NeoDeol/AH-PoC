@@ -367,7 +367,7 @@ body {
   color: inherit;
 }
 
-/* 첫 접속 언어 선택 화면 */
+/* 언어 선택 화면 (페이지를 열 때마다) */
 .lang-picker {
   flex: 1;
   overflow-y: auto;

@@ -4,7 +4,7 @@
     cond = run_conditions.collect(generate, search=search)   # dict
     md = run_conditions.markdown(cond)                        # 결과 .md 머리에 붙일 표
 
-기록 항목: 실행 시각, 주요 파일 해시(generate.py, search.py, backend/emergency.py, backend/emergency_i18n.py),
+기록 항목: 실행 시각, 주요 파일 해시(generate.py, search.py, factcheck.py, backend/emergency.py, backend/emergency_i18n.py),
 프롬프트 해시(generate의 SYS_* 문자열 전체), 생성 모델명, BM25 인덱스 경로, 증례 라벨 사용 여부(문서 수·증례 수),
 질의 확장 캐시(EXPAND_CACHE_TTL), CASE_AWARE. API 키 등 비밀 값은 넣지 않는다.
 데이터 경로는 AHPOC_DATA_DIR 기준 상대 표기로 남긴다 (저장소 문서에 절대경로를 적지 않게).
@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-HASH_FILES = ("generate.py", "search.py", "backend/emergency.py", "backend/emergency_i18n.py")
+HASH_FILES = ("generate.py", "search.py", "factcheck.py", "backend/emergency.py", "backend/emergency_i18n.py")
 PROMPT_NAMES = ("SYS_RAG", "SYS_CASE_RULE", "SYS_LAB_RULE", "SYS_EMERGENCY_RULE", "SYS_LANG_RULE", "SYS_LLM", "SYS_QUERY",
                 "SYS_ROUTE", "SYS_ROUTE_LANG", "SYS_MCQ")
 

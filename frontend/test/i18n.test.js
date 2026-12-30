@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
-import { t, LANGUAGES, DEFAULT_LANG, normalizeLang, initialLang, hasChosenLang, markLangChosen, deptName, evidenceLabel, _resources } from '../src/i18n/index.js';
+import { t, LANGUAGES, DEFAULT_LANG, normalizeLang, initialLang, deptName, evidenceLabel, _resources } from '../src/i18n/index.js';
 import { citedSourceList, formatDeptRecommendation, formatHospitals, hospitalOptions } from '../src/chatHelper.js';
 import { smallTalkReply, replyLang } from '../src/smallTalk.js';
 
@@ -54,20 +54,6 @@ test('normalizeLang / initialLang', () => {
   assert.equal(initialLang({ languages: ['fr-FR'], language: 'fr' }, store(null)), 'ko'); // 지원하지 않으면 한국어
   assert.equal(initialLang({ languages: ['en-US'] }, store('zh')), 'zh'); // 저장한 선택 우선
   assert.equal(initialLang(null, null), 'ko');
-});
-
-test('첫 접속 언어 선택: 직접 고른 뒤에만 건너뛴다', () => {
-  const data = new Map([['ahpoc_lang', 'en']]); // 자동 감지로 저장된 언어만 있으면 아직 고른 것이 아니다
-  const store = { getItem: (k) => data.get(k) ?? null, setItem: (k, v) => data.set(k, v) };
-  assert.equal(hasChosenLang(store), false);
-  markLangChosen(store);
-  assert.equal(hasChosenLang(store), true);
-  assert.equal(data.get('ahpoc_lang'), 'en');
-  // 저장소를 못 쓰면 고르지 않은 것으로 보고, 오류도 내지 않는다
-  const broken = { getItem: () => { throw new Error('x'); }, setItem: () => { throw new Error('x'); } };
-  assert.equal(hasChosenLang(null), false);
-  assert.equal(hasChosenLang(broken), false);
-  markLangChosen(broken);
 });
 
 test('t(): 자리표시자, 없는 키·언어는 한국어', () => {

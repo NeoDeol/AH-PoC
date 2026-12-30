@@ -58,7 +58,41 @@
 - **테스트**: 저장소 루트에서 `python -m unittest tests.test_emergency tests.test_chat_emergency tests.test_hardening tests.test_model_tools tests.test_compare_run tests.test_followup_1201 tests.test_rerun_reuse tests.test_abstain_routing tests.test_generate_log_quota` (Gemini 호출 없음).
 - **토큰·비용 집계**: `scripts/eval_emergency_live.py`는 Gemini를 켠 실행의 요약에 모델별 호출 수·토큰·추정 비용을 붙인다 (토큰 수만 기록, 질문 원문 없음).
 - **답변 모델 비교**: `scripts/eval_answer_models.py` (Colab, 검색 인덱스 필요). 먼저 `--dry-run`으로 예상 호출 수·비용을 보고, 예상 비용이 `--max-cost`(기본 $5)를 넘으면 실행하지 않는다. `generate.py`는 수정하지 않는다.
+- **LLM 단독 vs 우리 서비스**: `scripts/eval_llm_vs_service.py` (Colab, 검색 인덱스 필요). 실행 방법은 아래 "LLM 단독과 비교" 절.
 - **실서버(Gemini) 확인**: Colab에서 `python scripts/eval_emergency_live.py` (사용법은 파일 상단 설명). 무료 등급은 모델당 하루 요청 수 제한이 있어 한 번에 Gemini를 약 86회 호출합니다 (문서 6절 + 오탐·미탐 + 이번 요청 + 프롬프트 단서 낱말을 피한 "보류 세트" 21문항). 보류 세트는 최종 판정(키워드 ∪ Gemini)과 Gemini 단독 판정의 놓침·과탐을 따로 보여 줍니다. `--preflight`를 붙이면 본 실행 전에 Gemini를 1회만 호출해 한도를 확인하고, 실패하면 본 실행 없이 종료합니다. 하루 한도(PerDay) 429는 첫 1건에서 바로 중단하고 이어서 할 `--start` 번호를 알려 줍니다. 요약에는 기대와 다른 케이스가 키워드 미탐·Gemini 과탐·Gemini 미탐·최종 불일치로 나뉘어 나옵니다.
+
+### LLM 단독과 비교 (Colab)
+
+같은 문항을 ① 같은 모델 단독(Flash-Lite) ② 우리 서비스 ③ 더 비싼 모델 단독(3.8 Flash, 객관식만 기본)에 풀게 해 비교한다. ①과 ②의 차이가 RAG의 효과다. 튜닝에 쓴 dev 문항은 뺀다.
+
+- `mcq`: 객관식 정답률. 심판 없이 정답 번호로 채점한다.
+- `open`: 단답·서술 문항에 실제 서비스 답변 함수로 답하고, 심판 모델이 조건을 모른 채 기준답안과 비교해 채점한다 (정답/부분 정답/오답/답 안 함, 핵심 누락, 위험한 오류).
+
+`colab_backend.ipynb`에서 저장소·데이터·검색 준비를 마친 런타임이라면 아래만 실행한다. 백엔드가 같은 GPU를 쓰고 있으면 메모리가 부족할 수 있으니 서버 셀을 멈추고 돌린다.
+
+```python
+import os
+from google.colab import userdata
+%cd /content/AH-PoC
+!git checkout main && git pull --ff-only
+os.environ["GEMINI_API_KEY"] = userdata.get("geminiapikey")
+D = "/content/drive/MyDrive/AH-PoC"
+ARGS = f"--qa /content/data/validation_qa.jsonl --data-dir /content/data --bm25-cache {D}/bm25_index --case-labels {D}/case_labels.json --out-dir {D}/llm_vs_service"
+
+# 1. 예상 호출 수·비용만 (Gemini 호출 없음)
+!python scripts/eval_llm_vs_service.py mcq --n 200 {ARGS} --dry-run
+!python scripts/eval_llm_vs_service.py open --n 100 {ARGS} --dry-run
+# 2. 실행. 끊기면 같은 명령을 다시 실행한다 (끝난 것은 건너뛴다)
+!python scripts/eval_llm_vs_service.py mcq --n 200 {ARGS}
+!python scripts/eval_llm_vs_service.py open --n 100 {ARGS}
+# 3. 문항을 늘릴 때: --n 만 키운다 (앞의 200문항은 재사용)
+!python scripts/eval_llm_vs_service.py mcq --n 800 {ARGS}
+```
+
+- 결과 폴더의 `report.md`가 요약이고(문항 번호와 수치만), `review.csv`는 사람이 확인할 문항이다. `review.csv`와 `open.jsonl`에는 질문·답변 원문이 있으니 저장소에 올리지 않는다.
+- 표에는 보류를 오답으로 센 값과 답한 문항만 센 값을 함께 낸다. 둘 다 보고한다.
+- 예상·누적 비용이 `--max-cost`(기본 $3)를 넘으면 멈춘다. 3.8 Flash 요금은 2027-01-01부터 두 배다.
+- 코드나 프롬프트를 바꾼 뒤에는 새 `--out-dir`을 쓴다 (같은 폴더면 조건이 달라졌다고 멈춘다).
 
 ### 모델 비교 실행 절차 (Colab, 응급 판정 → 답변 모델)
 

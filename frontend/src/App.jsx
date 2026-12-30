@@ -22,7 +22,7 @@ import {
   regionDisplay,
 } from './chatHelper';
 import { smallTalkReply } from './smallTalk';
-import { t, LANGUAGES, deptName, initialLang, saveLang, normalizeLang, hasChosenLang, markLangChosen } from './i18n/index.js';
+import { t, LANGUAGES, deptName, initialLang, saveLang, normalizeLang } from './i18n/index.js';
 
 const USE_MOCK = import.meta.env.VITE_USE_MOCK === 'true';
 
@@ -86,8 +86,8 @@ const getUserLocation = (lang) =>
 function App() {
   // 화면 언어: 저장해 둔 선택 → 브라우저 언어 → 한국어
   const [lang, setLang] = useState(() => initialLang());
-  // 첫 접속이면 채팅 대신 언어 선택 화면을 보여 준다. 고른 뒤에는 설정에서 바꾼다
-  const [langChosen, setLangChosen] = useState(() => hasChosenLang());
+  // 페이지를 열 때마다(새로고침 포함) 언어 선택 화면부터 보여 준다. 고른 뒤에는 설정에서 바꾼다
+  const [langChosen, setLangChosen] = useState(false);
 
   // 상태 관리 (첫 인사는 언어를 바꾸면 따라 바뀌도록 문구 키로 둔다)
   const [messages, setMessages] = useState([
@@ -139,7 +139,6 @@ function App() {
 
   const chooseLang = (code) => {
     setLang(code);
-    markLangChosen();
     setLangChosen(true);
   };
 
