@@ -1,4 +1,4 @@
-"""복수 진료과 추천. Gemini 호출 없음."""
+"""복수 진료과 추천·temperature 0. Gemini 호출 없음."""
 
 import json
 from types import SimpleNamespace
@@ -42,6 +42,11 @@ def test_emergency_is_single(rd):  # noqa: F811
 def test_empty_is_error(rd):  # noqa: F811
     with pytest.raises(ValueError):
         run(rd, [])
+
+
+def test_temperature_zero(rd):  # noqa: F811
+    _, gc = run(rd, ["내과"])
+    assert gc.call_args.kwargs["config"]["temperature"] == 0
 
 
 def test_app_scrubs_every_reason():

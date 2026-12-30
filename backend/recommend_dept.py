@@ -237,6 +237,7 @@ def recommend_dept(question, lang=None):
                 model=GEMINI_MODEL,
                 contents=prompt,
                 config={
+                    "temperature": 0,  # 같은 질문에 같은 진료과가 나오도록 (답변·응급 판정과 같은 값)
                     "response_mime_type": "application/json",
                     "response_json_schema": RESPONSE_SCHEMA
                 }
