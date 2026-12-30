@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 import { t, LANGUAGES, DEFAULT_LANG, normalizeLang, initialLang, hasChosenLang, markLangChosen, deptName, evidenceLabel, _resources } from '../src/i18n/index.js';
-import { citedSourceList, formatDeptRecommendation, formatHospitals } from '../src/chatHelper.js';
+import { citedSourceList, formatDeptRecommendation, formatHospitals, hospitalOptions } from '../src/chatHelper.js';
 import { smallTalkReply, replyLang } from '../src/smallTalk.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -96,6 +96,23 @@ test('한국어: 진료과 추천 문구 불변', () => {
     formatDeptRecommendation({ needs_emergency: true, department: '응급의학과' }),
     '\n\n---\n\n🚨 **응급 상황이 의심됩니다. 즉시 119에 연락하세요.**\n\n가까운 응급실을 찾아드릴까요?'
   );
+});
+
+test('복수 진료과: 이유와 함께 순서대로, 병원 검색 항목은 진료과마다 하나', () => {
+  const ent = { department: '이비인후과', dept_code: 'D013', reason: '귀 문제일 수 있습니다.' };
+  const neuro = { department: '신경과', dept_code: 'D003', reason: '뇌 문제일 수 있습니다.' };
+  const multi = { ...ent, needs_emergency: false, departments: [ent, neuro] };
+  assert.equal(
+    formatDeptRecommendation(multi),
+    '\n\n---\n\n**추천 진료과** (관련성이 높은 순)\n\n1. **이비인후과** — 귀 문제일 수 있습니다.\n2. **신경과** — 뇌 문제일 수 있습니다.\n\n병원을 찾을 진료과를 골라 주세요.'
+  );
+  assert.deepEqual(hospitalOptions(multi), [{ ...ent, needs_emergency: false }, { ...neuro, needs_emergency: false }]);
+  // 1개면 예전 문구 그대로, 예전 응답 모양(departments 없음)도 동작
+  assert.equal(formatDeptRecommendation({ ...DEPT, departments: [DEPT] }), formatDeptRecommendation(DEPT));
+  assert.deepEqual(hospitalOptions(DEPT), [DEPT]);
+  // 응급이면 하나, 판단 보류면 없음
+  assert.equal(hospitalOptions({ ...multi, needs_emergency: true }).length, 1);
+  assert.deepEqual(hospitalOptions({ department: '판단 보류', dept_code: null, reason: '', needs_emergency: false }), []);
 });
 
 test('한국어: 병원 목록 문구 불변, 다른 언어는 병원 이름·주소 그대로', () => {

@@ -48,32 +48,63 @@ def _is_retryable(e):
 # 아래 needs_emergency는 Gemini의 판단이며, E1이면 chat()이 이 함수를 호출하지 않고 응급의학과로 고정한다.
 from .emergency import EMERGENCY_DEPT
 
+UNDECIDED = "판단 보류"
+MAX_DEPARTMENTS = 3  # 복수 진료과를 제시할 때 최대 개수
+
 # 공식 진료과 목록
 DEPARTMENTS = list(DEPT_CODES.keys())
-DEPARTMENTS.append("판단 보류")
+DEPARTMENTS.append(UNDECIDED)
 
 
 # Gemini 응답 JSON Schema
 RESPONSE_SCHEMA = {
     "type": "OBJECT",
     "properties": {
-        "department": {
-            "type": "STRING",
-            "enum": DEPARTMENTS
-        },
-        "reason": {
-            "type": "STRING"
+        # 관련성이 높은 순. 진료과가 명확하면 1개
+        "departments": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "department": {
+                        "type": "STRING",
+                        "enum": DEPARTMENTS
+                    },
+                    "reason": {
+                        "type": "STRING"
+                    }
+                },
+                "required": [
+                    "department",
+                    "reason"
+                ]
+            }
         },
         "needs_emergency": {
             "type": "BOOLEAN"
         }
     },
     "required": [
-        "department",
-        "reason",
+        "departments",
         "needs_emergency"
     ]
 }
+
+
+def _pick_departments(items):
+    """Gemini가 고른 진료과 목록 정리 → [(진료과, 이유), ...] (관련성 순, 1~MAX_DEPARTMENTS개).
+    목록에 없는 이름과 중복은 버린다. 첫 번째가 '판단 보류'면 보류만 남기고, 뒤에 섞인 '판단 보류'는 뺀다."""
+    picked = {}
+    for d in items or []:
+        name = d.get("department")
+        if name in DEPARTMENTS and name not in picked:
+            picked[name] = d.get("reason") or ""
+    if not picked:
+        raise ValueError("진료과 추천 결과가 비어 있습니다.")
+    names = list(picked)
+    if names[0] == UNDECIDED:
+        names = [UNDECIDED]
+    return [(n, picked[n]) for n in names if n != UNDECIDED or len(names) == 1][:MAX_DEPARTMENTS]
 
 
 def _reason_language(lang):
@@ -128,9 +159,10 @@ def recommend_dept(question, lang=None):
 
     Returns:
         dict:
-            department: 추천 진료과
+            department: 추천 진료과 (여러 개면 관련성이 가장 높은 첫 번째)
             dept_code: 진료과 코드
             reason: 추천 이유
+            departments: 추천 진료과 전체 [{"department", "dept_code", "reason"}] (관련성 순, 1~3개)
             needs_emergency: 응급 평가 필요 여부
     """
 
@@ -144,21 +176,21 @@ def recommend_dept(question, lang=None):
 
     주의사항:
     1. 질병을 확정적으로 진단하지 마세요.
-    2. 증상과 관련성이 높은 진료과를 하나 선택하세요.
+    2. 진료과가 명확하면 하나만 선택하세요. 증상의 원인이 서로 다른 진료과에 걸쳐 있어 하나로 정하기 어려우면 관련성이 높은 순서로 2개, 많아도 3개까지 선택하세요. 개수를 채우려고 관련성이 낮은 진료과를 넣지 마세요.
     3. 증상만으로 적절한 진료과를 판단하기 어려운 경우 '판단 보류'를 선택하세요.
     4. 추천 이유는 사용자가 이해하기 쉽게 작성하세요.
     5. 심각한 응급 증상이 의심되는 경우 `needs_emergency`를 `true`로 설정하세요.
     6. 응급 상황이 의심되면 일반 병원 검색보다 즉각적인 응급의료 이용을 안내해야 합니다.
     7. 순환기내과, 호흡기내과, 소화기내과 등 세부 내과 진료가 필요한 경우 모두 '내과'를 선택하세요.
     8. 흉부외과, 외과, 신경외과 등 외과 계열은 수술이나 외과적 처치가 필요한 상황이 명확한 경우에만 선택하세요.
-    9. 추천 이유에 언급하는 진료과는 최종 선택한 진료과와 일치해야 합니다. 선택할 수 없는 세부 진료과를 별도로 추천하지 마세요.
+    9. 추천 이유는 선택한 진료과마다 따로 1~2문장으로 쓰고, 그 이유에 언급하는 진료과는 해당 진료과와 일치해야 합니다. 선택할 수 없는 세부 진료과를 별도로 추천하지 마세요.
     10. 진료과 선택은 제공된 진료과 목록과 코드에 포함된 항목만 사용하세요.
 
     사용 가능한 진료과 목록:
     {available_departments}
 
     진료과 선택 규칙:
-    - 위 목록에 포함된 진료과 중 하나를 선택하세요.
+    - 위 목록에 포함된 진료과 중에서만 선택하세요.
     - 세부 진료과가 목록에 없다면 해당 세부 진료과가 속하는 상위 진료과를 선택하세요.
     - 진료과 목록에 없는 명칭이나 코드를 임의로 생성하지 마세요.
     - 증상 부위, 증상의 종류, 동반 증상 등 핵심 정보가 부족하여 적절한 진료과를 선택하기 어려운 경우에는 '판단 보류'를 선택하세요.
@@ -175,13 +207,14 @@ def recommend_dept(question, lang=None):
       · 머리 외상 후 구토·의식 변화, 뼈가 변형된 골절, 넓거나 깊은 화상
       · 전신 두드러기와 호흡곤란을 동반한 알레르기 반응, 약물·독극물 중독
       · 피를 토하거나 검은 변·많은 혈변
-    - `needs_emergency`가 `true`이면 진료과는 반드시 '응급의학과'를 선택하고, 추천 이유에 즉시 응급실 방문 또는 119 연락을 안내하세요.
+    - `needs_emergency`가 `true`이면 진료과는 반드시 '응급의학과' 하나만 선택하고, 추천 이유에 즉시 응급실 방문 또는 119 연락을 안내하세요.
 
     [판단 보류 우선 규칙]
     - 사용자가 통증이나 불편함을 호소하더라도 증상 부위와 구체적인 증상 유형을 전혀 파악할 수 없다면 반드시 '판단 보류'를 선택하세요.
     - '몸이 아프다', '몸이 이상하다', '어디가 불편한지 모르겠다'처럼 구체적인 증상 정보가 없는 경우에는 가정의학과를 선택하지 마세요.
     - 가정의학과는 구체적인 증상이나 건강 상담 목적이 확인되어 초기 진료가 적절한 경우에만 선택하세요.
     - 판단 보류 조건에 해당하면 가정의학과보다 판단 보류를 우선하세요.
+    - '판단 보류'는 단독으로만 선택하고 다른 진료과와 함께 넣지 마세요.
 
     사용자 질문:
     {question}
@@ -220,22 +253,27 @@ def recommend_dept(question, lang=None):
     
     result = json.loads(response.text)
 
-    department = result["department"]
-    reason = result["reason"]
+    picked = _pick_departments(result["departments"])
     needs_emergency = bool(result["needs_emergency"])
 
-    # 응급이면 진료과와 무관하게 응급의학과(응급실)로 안내한다
+    # 응급이면 진료과와 무관하게 응급의학과(응급실) 하나로 안내한다
     if needs_emergency:
-        department = EMERGENCY_DEPT
+        reason = dict(picked).get(EMERGENCY_DEPT) or picked[0][1]
+        picked = [(EMERGENCY_DEPT, reason)]
 
-    # 진료과 이름을 공식 API 코드로 변환
-    dept_code = DEPT_CODES.get(department)
+    departments = [
+        {
+            "department": name,
+            "dept_code": DEPT_CODES.get(name),  # 진료과 이름을 공식 API 코드로 변환
+            "reason": _localize_reason(reason, lang),
+        }
+        for name, reason in picked
+    ]
 
     return {
-        "department": department,
-        "dept_code": dept_code,
-        "reason": _localize_reason(reason, lang),
-        "needs_emergency": needs_emergency
+        **departments[0],
+        "needs_emergency": needs_emergency,
+        "departments": departments,
     }
 
 
@@ -245,7 +283,8 @@ if __name__ == "__main__":
     result = recommend_dept(question)
 
     print("\n===== 진료과 추천 결과 =====")
-    print("추천 진료과:", result["department"])
-    print("진료과 코드:", result["dept_code"])
-    print("추천 이유:", result["reason"])
+    for d in result["departments"]:
+        print("추천 진료과:", d["department"])
+        print("진료과 코드:", d["dept_code"])
+        print("추천 이유:", d["reason"])
     print("응급 평가 필요:", result["needs_emergency"])

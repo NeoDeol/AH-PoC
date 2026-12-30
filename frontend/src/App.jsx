@@ -9,7 +9,7 @@ import {
   citedSourceList,
   formatDeptRecommendation,
   formatHospitals,
-  canOfferHospitals,
+  hospitalOptions,
   splitNotices,
   shouldShowAnswer,
   startsMentalSupport,
@@ -22,7 +22,7 @@ import {
   regionDisplay,
 } from './chatHelper';
 import { smallTalkReply } from './smallTalk';
-import { t, LANGUAGES, initialLang, saveLang, normalizeLang, hasChosenLang, markLangChosen } from './i18n/index.js';
+import { t, LANGUAGES, deptName, initialLang, saveLang, normalizeLang, hasChosenLang, markLangChosen } from './i18n/index.js';
 
 const USE_MOCK = import.meta.env.VITE_USE_MOCK === 'true';
 
@@ -212,9 +212,9 @@ function App() {
           noticesAfter,
           sources: showAnswer ? citedSourceList(insufficient, data.sources, lang) : [],
           openSource: null, // 펼친 근거 번호 (없으면 null)
-          // 진료과가 정해졌거나 응급이면 병원 검색 버튼을 붙인다
-          hospitalOffer: canOfferHospitals(data.hospital) ? data.hospital : null,
-          offerAnswered: false,
+          // 진료과가 정해졌거나 응급이면 병원 검색 버튼을 붙인다 (진료과마다 하나, 누른 버튼은 목록에서 뺀다)
+          hospitalOffers: hospitalOptions(data.hospital),
+          multiDept: hospitalOptions(data.hospital).length > 1,
         },
       ]);
     } catch (error) {
@@ -248,27 +248,29 @@ function App() {
     );
   };
 
-  // "근처 병원 추천받기" 버튼 응답 처리
-  const handleHospitalOffer = async (msgId, dept, accepted) => {
+  // 병원 검색 버튼 목록 바꾸기 (offers: 남길 진료과 목록)
+  const setHospitalOffers = (msgId, offers) => {
+    setMessages((prev) => prev.map((m) => (m.id === msgId ? { ...m, hospitalOffers: offers } : m)));
+  };
+
+  // "근처 병원 추천받기" 버튼 응답 처리. offers: 누르기 전의 버튼 목록, dept: 누른 진료과 (거절이면 null)
+  const handleHospitalOffer = async (msgId, offers, dept, multi) => {
     if (isTyping) return;
 
-    // 버튼은 한 번만 누를 수 있게 숨긴다
-    setMessages((prev) =>
-      prev.map((m) => (m.id === msgId ? { ...m, offerAnswered: true } : m))
-    );
+    // 누른 버튼은 숨긴다. 복수 진료과면 다른 진료과 버튼은 남기고, 거절하면 모두 숨긴다
+    setHospitalOffers(msgId, dept ? offers.filter((d) => d !== dept) : []);
 
-    const answerText = accepted
-      ? dept.needs_emergency
-        ? t('user.findEmergency', lang)
-        : t('user.findHospital', lang)
-      : t('user.decline', lang);
+    let answerText = t('user.decline', lang);
+    if (dept?.needs_emergency) answerText = t('user.findEmergency', lang);
+    else if (dept && multi) answerText = t('offer.dept', lang, { dept: deptName(dept.department, lang) });
+    else if (dept) answerText = t('user.findHospital', lang);
 
     setMessages((prev) => [
       ...prev,
       { id: Date.now(), sender: 'user', text: answerText },
     ]);
 
-    if (!accepted) {
+    if (!dept) {
       addBotMessage(t('bot.declined', lang));
       return;
     }
@@ -283,8 +285,9 @@ function App() {
         if (location.error) {
           // 오류 안내 대신 지역 선택(시·도 → 시·군·구)을 보여 준다. 고른 지역은 이 화면 상태에만 두고 저장하지 않는다.
           // 위치 권한을 바꾼 뒤 다시 시도할 수 있도록 원래 버튼도 다시 보여 준다.
+          setHospitalOffers(msgId, offers);
           setMessages((prev) => [
-            ...prev.map((m) => (m.id === msgId ? { ...m, offerAnswered: false } : m)),
+            ...prev,
             {
               id: Date.now() + Math.random(),
               sender: 'bot',
@@ -617,20 +620,25 @@ function App() {
                     </div>
                   )}
                   {renderNotices(msg.noticesAfter)}
-                  {msg.hospitalOffer && !msg.offerAnswered && (
+                  {msg.hospitalOffers?.length > 0 && (
                     <div className="offer-buttons">
-                      <button
-                        className="offer-btn primary"
-                        onClick={() => handleHospitalOffer(msg.id, msg.hospitalOffer, true)}
-                        disabled={isTyping}
-                      >
-                        {msg.hospitalOffer.needs_emergency
-                          ? t('offer.emergency', lang)
-                          : t('offer.yes', lang)}
-                      </button>
+                      {msg.hospitalOffers.map((dept) => (
+                        <button
+                          key={dept.department}
+                          className="offer-btn primary"
+                          onClick={() => handleHospitalOffer(msg.id, msg.hospitalOffers, dept, msg.multiDept)}
+                          disabled={isTyping}
+                        >
+                          {dept.needs_emergency
+                            ? t('offer.emergency', lang)
+                            : msg.multiDept
+                              ? t('offer.dept', lang, { dept: deptName(dept.department, lang) })
+                              : t('offer.yes', lang)}
+                        </button>
+                      ))}
                       <button
                         className="offer-btn"
-                        onClick={() => handleHospitalOffer(msg.id, msg.hospitalOffer, false)}
+                        onClick={() => handleHospitalOffer(msg.id, msg.hospitalOffers, null)}
                         disabled={isTyping}
                       >
                         {t('offer.no', lang)}

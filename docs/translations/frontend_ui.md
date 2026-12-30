@@ -38,9 +38,12 @@
 | `dept.emergencyHeadline` | 🚨 **응급 상황이 의심됩니다. 즉시 119에 연락하세요.** | 🚨 **This may be an emergency. Call 119 right away.** | 🚨 **可能是紧急情况。请立即拨打119。** | 🚨 **緊急の可能性があります。すぐに119に連絡してください。** | Claude | |
 | `dept.emergencyAsk` | 가까운 응급실을 찾아드릴까요? | Shall I find the nearest emergency room? | 需要帮您查找附近的急诊室吗？ | 近くの救急外来をお探ししましょうか？ | Claude | |
 | `dept.recommended` | **추천 진료과: {dept}** | **Recommended department: {dept}** | **推荐科室：{dept}** | **推奨診療科：{dept}** | Claude | |
+| `dept.recommendedMulti` | **추천 진료과** (관련성이 높은 순) | **Recommended departments** (most relevant first) | **推荐科室**（按相关性排序） | **推奨診療科**（関連性の高い順） | Claude | |
 | `dept.ask` | 근처 {dept} 병원을 추천받으시겠어요? | Would you like recommendations for nearby {dept} hospitals? | 需要为您推荐附近的{dept}医院吗？ | 近くの{dept}の病院をご案内しましょうか？ | Claude | |
+| `dept.askMulti` | 병원을 찾을 진료과를 골라 주세요. | Choose a department to find nearby hospitals. | 请选择要查找医院的科室。 | 病院を探す診療科を選んでください。 | Claude | |
 | `offer.emergency` | 가까운 응급실 찾기 | Find the nearest emergency room | 查找附近急诊室 | 近くの救急外来を探す | Claude | |
 | `offer.yes` | 네, 근처 병원 찾기 | Yes, find nearby hospitals | 好的，查找附近医院 | はい、近くの病院を探す | Claude | |
+| `offer.dept` | {dept} 병원 찾기 | Find {dept} hospitals | 查找{dept}医院 | {dept}の病院を探す | Claude | |
 | `offer.no` | 괜찮아요 | No, thanks | 不用了 | 結構です | Claude | |
 | `user.findEmergency` | 가까운 응급실 찾아줘 | Find the nearest emergency room | 帮我找附近的急诊室 | 近くの救急外来を探して | Claude | |
 | `user.findHospital` | 근처 병원 찾아줘 | Find nearby hospitals | 帮我找附近的医院 | 近くの病院を探して | Claude | |

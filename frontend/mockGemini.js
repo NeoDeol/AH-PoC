@@ -47,11 +47,17 @@ const CHAT_SCHEMA = {
         required: ['num', 'src', 'evidence_type', 'text', 'cited'],
       },
     },
-    department: { type: 'STRING', enum: DEPARTMENTS },
-    reason: { type: 'STRING' },
+    departments: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: { department: { type: 'STRING', enum: DEPARTMENTS }, reason: { type: 'STRING' } },
+        required: ['department', 'reason'],
+      },
+    },
     needs_emergency: { type: 'BOOLEAN' },
   },
-  required: ['answer', 'insufficient', 'sources', 'department', 'reason', 'needs_emergency'],
+  required: ['answer', 'insufficient', 'sources', 'departments', 'needs_emergency'],
 };
 
 const chatPrompt = (message) => `당신은 한국어 의료 상담 챗봇의 "목업 데이터 생성기"입니다.
@@ -66,8 +72,8 @@ const chatPrompt = (message) => `당신은 한국어 의료 상담 챗봇의 "�
   text는 근거 본문 1~3문장이며, 그중 최소 1개는 250자 이상으로 길게 씁니다.
   answer에서 실제로 인용한 자료만 cited=true, 인용하지 않은 자료는 cited=false (최소 1개는 false).
 - 질문이 의료와 무관하거나 근거로 답하기 어려우면 insufficient=true, answer="제공된 자료에서 확인할 수 없습니다.", sources=[].
-- department: 목록 중 가장 알맞은 진료과. 판단이 어려우면 "판단 보류".
-- reason: 해당 진료과를 추천하는 이유 1~2문장.
+- departments: 진료과가 명확하면 1개, 여러 진료과가 가능하면 관련성이 높은 순으로 2~3개. 판단이 어려우면 "판단 보류" 하나만.
+  reason은 진료과마다 추천하는 이유 1~2문장. 응급이 의심되면 "응급의학과" 하나만.
 - needs_emergency: 흉통, 호흡곤란, 의식 저하, 심한 출혈 등 응급이 의심되면 true.
 
 사용자 질문: ${message}`;
@@ -134,16 +140,18 @@ function toChatResponse(g) {
         score: null,
         lang: 'ko',
       }));
+  const departments = (g.departments || []).slice(0, 3).map((d) => ({
+    department: d.department,
+    dept_code: DEPT_CODES[d.department] || null,
+    reason: d.reason,
+  }));
   return {
     answer: g.answer,
     insufficient,
     sources,
-    hospital: {
-      department: g.department,
-      dept_code: DEPT_CODES[g.department] || null,
-      reason: g.reason,
-      needs_emergency: Boolean(g.needs_emergency),
-    },
+    hospital: departments.length
+      ? { ...departments[0], needs_emergency: Boolean(g.needs_emergency), departments }
+      : null,
   };
 }
 

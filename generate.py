@@ -392,7 +392,8 @@ def _format_chunks(chunks, max_chars=1500, with_type=None):
 
 def rag_system(emergency=False, lang_rule=""):
     """답변 시스템 프롬프트: SYS_RAG (+ 증례 규칙) (+ 응급 규칙) (+ 언어 규칙)"""
-    return SYS_RAG + (SYS_CASE_RULE if CASE_AWARE else "") + (SYS_EMERGENCY_RULE if emergency else "") + lang_rule
+    return (SYS_RAG + (SYS_CASE_RULE if CASE_AWARE else "")
+            + (SYS_EMERGENCY_RULE if emergency else "") + lang_rule)
 
 
 # ---------------------------------------------------------------------------

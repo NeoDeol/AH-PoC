@@ -86,6 +86,15 @@ export function canOfferHospitals(dept) {
   return Boolean(dept.dept_code) && dept.department !== '판단 보류';
 }
 
+// 병원을 찾을 수 있는 추천 진료과 목록 (관련성 순). 항목은 /api/hospitals에 그대로 보낼 수 있는 모양이다.
+// 응급이면 응급의학과 하나. departments가 없는 응답(E1 고정 안내 등)은 대표 진료과 하나로 본다.
+export function hospitalOptions(dept) {
+  if (!canOfferHospitals(dept)) return [];
+  const { departments, ...main } = dept;
+  if (dept.needs_emergency || !Array.isArray(departments) || departments.length === 0) return [main];
+  return departments.map((d) => ({ ...d, needs_emergency: false })).filter(canOfferHospitals);
+}
+
 // 진료과 추천 결과(recommend_dept)를 마크다운으로 변환한다.
 // 응답에 hospital 필드가 없으면 빈 문자열을 반환해 기존 화면에 영향이 없다.
 export function formatDeptRecommendation(dept, lang) {
@@ -96,6 +105,15 @@ export function formatDeptRecommendation(dept, lang) {
   if (dept.needs_emergency) {
     parts.push(t('dept.emergencyHeadline', lang));
     parts.push(t('dept.emergencyAsk', lang));
+  } else if (hospitalOptions(dept).length > 1) {
+    // 복수 진료과: 관련성이 높은 순서로 이유와 함께
+    parts.push(t('dept.recommendedMulti', lang));
+    parts.push(
+      hospitalOptions(dept)
+        .map((d, i) => `${i + 1}. **${deptName(d.department, lang)}**${d.reason ? ` — ${d.reason.replace(/\s*\n\s*/g, ' ')}` : ''}`)
+        .join('\n')
+    );
+    parts.push(t('dept.askMulti', lang));
   } else if (canOfferHospitals(dept)) {
     // 진료과 값(dept.department)은 한국어 코드값 그대로 두고 화면 표시만 번역한다
     const name = deptName(dept.department, lang);

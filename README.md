@@ -30,6 +30,11 @@
 | `scripts/eval_emergency_live.py` | 응급 판정을 실제 Gemini로 확인하는 Colab용 스크립트 |
 | `colab_backend.ipynb` | Colab에서 백엔드를 띄우는 노트북 |
 
+## 답변 안전장치와 진료과 추천
+
+- **복수 진료과**: 진료과가 명확하면 1개, 여러 진료과가 가능하면 관련성 순으로 최대 3개를 `hospital.departments`에 담습니다. 기존 `hospital.department`는 그중 첫 번째입니다. 응급이면 응급의학과 하나, 판단이 어려우면 "판단 보류"입니다.
+- 테스트: `pip install pytest` 후 `python -m pytest tests/test_multi_dept.py` (환경변수 `GEMINI_API_KEY`가 필요하지만 아무 값이나 됩니다. Gemini 호출 없음).
+
 ## 응급 판정
 
 `/api/chat`은 질문을 받으면 의도 분류보다 먼저 응급 여부를 판정합니다. 기준과 안내 문구는 [docs/emergency_criteria_v1.md](docs/emergency_criteria_v1.md)를 따릅니다.

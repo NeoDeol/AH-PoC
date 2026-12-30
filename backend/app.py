@@ -5,6 +5,7 @@ AH-PoC  FastAPI 서버 (React ↔ Colab 연결)
     GET  /api/health     → {search_loaded, generate_ready}
     POST /api/chat       → {answer, insufficient, sources, hospital, intent, emergency}
                            sources[i].evidence_group: "confirmed"(T1·T2·T4~T7) | "case"(T3 개별 증례) — 2026-12-12 추가 필드
+                           hospital.departments: 추천 진료과 1~3개 [{department, dept_code, reason}] (관련성 순. 첫 번째 = hospital.department)
     POST /api/hospitals  → find_nearby() 결과 그대로. 좌표(lat, lon) 대신 region {sido, sigungu}로도 검색 (좌표가 있으면 좌표 우선)
 
 실행 (저장소 루트에서)
@@ -471,6 +472,10 @@ def _scrub(text, where):
 def _scrub_hospital(hospital):
     if hospital and hospital.get("reason"):
         hospital = {**hospital, "reason": _scrub(hospital["reason"], "dept_reason")}
+    if hospital and hospital.get("departments"):  # 복수 진료과: 진료과마다 이유가 있다
+        hospital = {**hospital, "departments": [
+            {**d, "reason": _scrub(d.get("reason"), "dept_reason")} for d in hospital["departments"]
+        ]}
     return hospital
 
 

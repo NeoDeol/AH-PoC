@@ -38,7 +38,7 @@ def test_longest_name_first(rd):
 
 def test_recommend_dept_returns_localized_reason(rd):
     fake = SimpleNamespace(text=json.dumps({
-        "department": "신경과", "reason": "建议前往神经과就诊。", "needs_emergency": False}))
+        "departments": [{"department": "신경과", "reason": "建议前往神经과就诊。"}], "needs_emergency": False}))
     with mock.patch.object(rd.client.models, "generate_content", return_value=fake) as gc:
         out = rd.recommend_dept("我经常头痛", lang="zh")
     assert out["department"] == "신경과"  # 코드값은 한국어 그대로 (공공 API·화면 번역용)
