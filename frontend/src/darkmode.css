@@ -191,3 +191,13 @@ body.dark-mode {
   border-color: #5e7399;
   color: #e5e5e5;
 }
+
+/* 다크모드 하이퍼링크 (지도·길찾기 등): 기본 파랑은 어두운 배경에서 잘 안 보여 노랑으로 */
+.chat-container.dark a,
+.chat-container.dark a:visited {
+  color: #facc15;
+}
+
+.chat-container.dark a:hover {
+  color: #fde047;
+}
