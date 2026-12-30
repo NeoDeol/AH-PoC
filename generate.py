@@ -101,6 +101,13 @@ SYS_CASE_RULE = """
 # False로 두면 수정 전(근거 유형 표시·증례 규칙 없음)과 같다. 수정 전후 비교·되돌리기용
 CASE_AWARE = True
 
+# 개인 검사 수치의 정상·비정상 확정 금지 (연구계획서 2절). 모든 답변에 붙는다.
+SYS_LAB_RULE = """
+[검사 수치] 사용자가 자신의 검사 수치(예: 혈압, 혈당, 간 수치)를 말하더라도 그 수치를 판정하지 않습니다.
+- 그 수치가 정상인지 비정상인지, 높은지 낮은지, 어떤 병에 해당하는지 확정하지 않습니다. "정상입니다", "당뇨병 수치입니다"처럼 쓰지 않습니다.
+- 자료에 나온 기준값, 임상적 특징, 검사 사례는 "자료에서는 ~를 기준으로 설명합니다"처럼 참고 정보로만 소개합니다.
+- 개인 수치의 해석은 의료진에게 확인하도록 안내합니다."""
+
 # 응급 의심 질문(answer(emergency=True))일 때만 SYS_RAG 뒤에 붙는 규칙
 SYS_EMERGENCY_RULE = """
 10. 사용자의 증상은 응급일 수 있습니다. "경과를 지켜보세요", "지켜봐도 됩니다", "집에서 쉬세요"처럼 대기·관찰을 권하는 표현과 응급이 아니라는 단정은 쓰지 않고, 즉시 119 또는 응급실 이용을 권합니다."""
@@ -391,8 +398,8 @@ def _format_chunks(chunks, max_chars=1500, with_type=None):
 
 
 def rag_system(emergency=False, lang_rule=""):
-    """답변 시스템 프롬프트: SYS_RAG (+ 증례 규칙) (+ 응급 규칙) (+ 언어 규칙)"""
-    return (SYS_RAG + (SYS_CASE_RULE if CASE_AWARE else "")
+    """답변 시스템 프롬프트: SYS_RAG (+ 증례 규칙) + 검사 수치 규칙 (+ 응급 규칙) (+ 언어 규칙)"""
+    return (SYS_RAG + (SYS_CASE_RULE if CASE_AWARE else "") + SYS_LAB_RULE
             + (SYS_EMERGENCY_RULE if emergency else "") + lang_rule)
 
 

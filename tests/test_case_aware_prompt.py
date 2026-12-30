@@ -75,7 +75,7 @@ def test_case_aware_off_restores_old_format(tmp_path):
         text = generate._format_chunks(_chunks())
         assert text.startswith("[1] (출처: 대한당뇨병학회)\n가이드라인 본문")
         assert "증례 보고" not in text
-        assert generate.rag_system() == generate.SYS_RAG
+        assert generate.rag_system() == generate.SYS_RAG + generate.SYS_LAB_RULE
 
 
 def test_mcq_prompt_keeps_old_format(tmp_path):
@@ -88,7 +88,7 @@ def test_other_rules_unchanged():
     assert generate.SYS_RAG.rstrip().endswith(OLD_SYS_RAG_TAIL)
     assert "증례" not in generate.SYS_RAG
     sysp = generate.rag_system(emergency=True, lang_rule="X")
-    assert sysp == generate.SYS_RAG + generate.SYS_CASE_RULE + generate.SYS_EMERGENCY_RULE + "X"
+    assert sysp == generate.SYS_RAG + generate.SYS_CASE_RULE + generate.SYS_LAB_RULE + generate.SYS_EMERGENCY_RULE + "X"
     assert generate.SYS_EMERGENCY_RULE.strip().startswith("10.")
     for phrase in ("사례가 보고되었습니다", "일반적인 경향, 빈도, 원인", "일반적인 근거가 부족하다"):
         assert phrase in generate.SYS_CASE_RULE
@@ -110,5 +110,5 @@ def test_answer_sends_typed_header_and_case_rule(tmp_path):
         out = generate.answer("무릎이 부어요")
     prompt, system = calls[-1]
     assert "(출처: KJM · 증례 보고)" in prompt
-    assert system == generate.SYS_RAG + generate.SYS_CASE_RULE
+    assert system == generate.SYS_RAG + generate.SYS_CASE_RULE + generate.SYS_LAB_RULE
     assert not out["insufficient"]

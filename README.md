@@ -32,6 +32,7 @@
 
 ## 답변 안전장치와 진료과 추천
 
+- **개인 검사 수치**: 정상·비정상을 확정하지 않도록 답변 프롬프트(`SYS_LAB_RULE`)와 진료과 추천 프롬프트에 규칙이 있습니다.
 - **복수 진료과**: 진료과가 명확하면 1개, 여러 진료과가 가능하면 관련성 순으로 최대 3개를 `hospital.departments`에 담습니다. 기존 `hospital.department`는 그중 첫 번째입니다. 응급이면 응급의학과 하나, 판단이 어려우면 "판단 보류"입니다.
 - 테스트: `pip install pytest` 후 `python -m pytest tests/test_multi_dept.py` (환경변수 `GEMINI_API_KEY`가 필요하지만 아무 값이나 됩니다. Gemini 호출 없음).
 
