@@ -9,3 +9,4 @@ bm25_index/
 eval/out/
 eval_*.log
 !notebooks/model_eval_*.ipynb
+feedback.jsonl

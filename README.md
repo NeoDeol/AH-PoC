@@ -37,7 +37,10 @@
 - **복수 진료과**: 진료과가 명확하면 1개, 여러 진료과가 가능하면 관련성 순으로 최대 3개를 `hospital.departments`에 담습니다. 기존 `hospital.department`는 그중 첫 번째입니다. 응급이면 응급의학과 하나, 판단이 어려우면 "판단 보류"입니다.
 - **답변 언어**: 화면에서 고른 언어가 아니라 **질문을 쓴 언어**로 답합니다. 한자만 있는 짧은 질문처럼 애매할 때만 화면 언어를 따릅니다.
 - **직전 답변 번역** (`backend/translate.py`): "한국어로 해석해줘", "Translate that into English"처럼 말하면 검색을 다시 하지 않고 직전 답변·진료과 이유·응급 안내를 그 언어로 옮깁니다(`intent: "translate"`). 근거 번호는 그대로이고, 옮기면서 수치·약물명이 달라진 문장은 뺍니다. 한국어·영어·중국어·일본어만 됩니다. 요청 문장은 규칙으로 알아내며(`multilang/translate_request.py`), "혈액검사 결과 해석해줘"처럼 다른 내용이 섞이면 일반 질문으로 처리합니다.
-- 테스트: `pip install pytest` 후 `python -m pytest tests/test_factcheck.py tests/test_multi_dept.py tests/test_translate_reply.py` (환경변수 `GEMINI_API_KEY`가 필요하지만 아무 값이나 됩니다. Gemini 호출 없음).
+- **진료 준비 카드** (`backend/visit_card.py`, `POST /api/visit-card`): 버튼을 누르면 사용자가 직접 쓴 말을 증상 요약과 의료진에게 물어볼 질문으로 정리합니다. 한국어가 아니면 사용자 언어와 한국어를 함께 적습니다. 항목마다 사용자 말의 인용을 받아 실제로 한 말인지 확인하고, 말하지 않은 수치·약물명이 있으면 뺍니다. 챗봇 답변, 제안 버튼으로 보낸 질문, 위기 표현은 쓰지 않으며 응급(E1) 턴에는 버튼이 나오지 않습니다.
+- **이어서 물어볼 질문** (`backend/followups.py`, `POST /api/followups`): 답변을 보여 준 뒤 따로 불러 2~3개를 버튼으로 보여 줍니다. 의학 답변마다 Gemini 호출이 1회 늘어납니다. 실패하거나 응급·상담 안내가 있으면 버튼이 나오지 않습니다.
+- **도움됨/아쉬움** (`backend/feedback.py`, `POST /api/feedback`): 평가, 시각, 답변 언어, 의도, 보류 여부만 저장합니다(질문·답변 원문, 세션 ID, IP 없음). 저장 위치는 환경변수 `AHPOC_FEEDBACK_PATH` → Colab이면 Drive의 `AH-PoC/feedback.jsonl` → 저장소의 `feedback.jsonl`(git 제외) 순서입니다. 집계: `python -m backend.feedback [파일]`.
+- 테스트: `pip install pytest` 후 `python -m pytest tests/test_after_answer.py tests/test_factcheck.py tests/test_multi_dept.py tests/test_translate_reply.py` (환경변수 `GEMINI_API_KEY`가 필요하지만 아무 값이나 됩니다. Gemini 호출 없음).
 
 ## 응급 판정
 

@@ -20,6 +20,11 @@ import {
   sigunguList,
   regionReady,
   regionDisplay,
+  afterAnswer,
+  cardMessages,
+  cardIsEmpty,
+  cardLabel,
+  cardToText,
 } from './chatHelper';
 import { smallTalkReply } from './smallTalk';
 import { t, LANGUAGES, deptName, initialLang, saveLang, normalizeLang } from './i18n/index.js';
@@ -32,6 +37,20 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
 // 병원 검색은 목업 모드에서도 실제 백엔드(/api/hospitals)를 쓴다.
 const CHAT_URL = USE_MOCK ? '/mock-api/chat' : `${API_BASE_URL}/api/chat`;
 const HOSPITALS_URL = `${API_BASE_URL}/api/hospitals`;
+// 답변 뒤 기능(질문 제안·카드·평가)도 실제 백엔드를 쓴다. 제안은 실패하면 버튼이 안 나올 뿐이다.
+const FOLLOWUPS_URL = `${API_BASE_URL}/api/followups`;
+const VISIT_CARD_URL = `${API_BASE_URL}/api/visit-card`;
+const FEEDBACK_URL = `${API_BASE_URL}/api/feedback`;
+
+const postJson = async (url, body) => {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+};
 // 목업 안내 문구는 i18n 리소스 app.mockNotice
 
 // 대화 구분용 ID. 보내지 않으면 서버가 IP로 사용자를 구분해서
@@ -102,12 +121,20 @@ function App() {
   // 위기(E1_MENTAL) 판정 이후 이 화면을 연 동안 상담 번호를 작은 고정 안내로 남긴다 (메모리에만)
   const [mentalPinned, setMentalPinned] = useState(false);
 
+  // 말풍선 id → 이어서 물어볼 질문 목록 / 평가 { value: 'up'|'down'|'none', status: 'saved'|'failed' } / 카드 복사 결과.
+  // messages에 넣으면 바뀔 때마다 맨 아래로 스크롤되므로 따로 둔다
+  const [followups, setFollowups] = useState({});
+  const [ratings, setRatings] = useState({});
+  const [copyState, setCopyState] = useState({});
+
   // 설정 패널 상태
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isDarkMode, setIsDarkMode] = useState(false);
   const [fontSize, setFontSize] = useState(16);
 
   // 스크롤 자동 이동을 위한 Ref
+  const chatRef = useRef(null);
+  const nearBottomRef = useRef(true);
   const messagesEndRef = useRef(null);
 
   // 사용자 위치 (첫 질문 때 한 번 받아서 재사용)
@@ -121,6 +148,11 @@ function App() {
   useEffect(() => {
     scrollToBottom();
   }, [messages, isTyping]);
+
+  // 질문 제안은 답변보다 늦게 온다. 위로 올려 읽고 있으면 화면을 움직이지 않는다
+  useEffect(() => {
+    if (nearBottomRef.current) scrollToBottom();
+  }, [followups]);
 
   // 화면 언어: <html lang> (CJK 글꼴 선택·스크린리더 발음) + 저장
   useEffect(() => {
@@ -143,9 +175,16 @@ function App() {
   };
 
   // 메시지 전송 핸들러
-  const handleSendMessage = async (e) => {
+  const handleSendMessage = (e) => {
     e?.preventDefault();
-    const trimmed = inputText.trim();
+    if (!inputText.trim() || isTyping) return;
+    setInputText('');
+    sendMessage(inputText);
+  };
+
+  // suggested: "이어서 물어볼 질문" 버튼으로 보낸 질문 (사용자가 직접 한 말이 아니므로 진료 준비 카드에 쓰지 않는다)
+  const sendMessage = async (text, suggested = false) => {
+    const trimmed = text.trim();
     if (!trimmed || isTyping) return;
 
     // 1. 사용자 메시지 추가
@@ -155,7 +194,6 @@ function App() {
       text: trimmed,
     };
     setMessages((prev) => [...prev, userMsg]);
-    setInputText('');
 
     // 인사·잡담이면 백엔드(검색·진료과 추천)를 거치지 않고 바로 답한다
     const smallTalk = smallTalkReply(trimmed, lang);
@@ -200,10 +238,15 @@ function App() {
       const botText = showAnswer ? data.answer || '' : '';
       const tailText = showAnswer ? deptText : deptText.replace(/^\s*---\s*/, '');
 
+      const extras = afterAnswer(data, showAnswer);
+      const botId = Date.now() + 1;
+
       setMessages((prev) => [
-        ...prev,
+        ...prev.map((m) => (m.id === userMsg.id ? { ...m, cardSource: extras.cardSource && !suggested } : m)),
         {
-          id: Date.now() + 1,
+          id: botId,
+          extras,
+          feedback: { id: newSessionId(), intent: data.intent || null, insufficient }, // 평가용 임의 ID (세션 ID와 무관)
           sender: 'bot',
           text: botText,
           // 답변·안내 문구의 언어 (서버가 한국어일 때는 lang을 보내지 않는다)
@@ -221,6 +264,7 @@ function App() {
           multiDept: hospitalOptions(data.hospital).length > 1,
         },
       ]);
+      if (extras.followups) loadFollowups(botId, trimmed, data.answer, normalizeLang(data.lang) || 'ko');
     } catch (error) {
       console.error('Error:', error);
       setMessages((prev) => [
@@ -241,6 +285,60 @@ function App() {
       ...prev,
       { id: Date.now() + Math.random(), sender: 'bot', text },
     ]);
+  };
+
+  // 이어서 물어볼 질문: 답변을 보여 준 뒤 따로 받아 온다 (기다리지 않는다)
+  const loadFollowups = async (msgId, question, answer, answerLang) => {
+    try {
+      const { questions } = await postJson(FOLLOWUPS_URL, { question, answer, lang: answerLang });
+      if (!questions?.length) return;
+      const el = chatRef.current;
+      nearBottomRef.current = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+      setFollowups((prev) => ({ ...prev, [msgId]: questions }));
+    } catch (error) {
+      console.warn('이어서 물어볼 질문 오류:', error.message);
+    }
+  };
+
+  // 도움됨/아쉬움: 질문·답변 내용은 보내지 않는다. 같은 버튼을 다시 누르면 취소
+  const rate = async (msg, value) => {
+    const before = ratings[msg.id];
+    if (before?.status === 'saving') return;
+    const next = before?.value === value ? 'none' : value;
+    setRatings((prev) => ({ ...prev, [msg.id]: { value: next, status: 'saving' } }));
+    try {
+      await postJson(FEEDBACK_URL, { ...msg.feedback, rating: next, lang: msg.contentLang });
+      setRatings((prev) => ({ ...prev, [msg.id]: { value: next, status: 'saved' } }));
+    } catch (error) {
+      console.warn('평가 저장 오류:', error.message);
+      setRatings((prev) => ({ ...prev, [msg.id]: { value: before?.value || 'none', status: 'failed' } }));
+    }
+  };
+
+  // 진료 준비 카드: 이 화면에서 사용자가 직접 쓴 증상·질문만 보낸다
+  const makeCard = async (cardLang) => {
+    if (isTyping) return;
+    setIsTyping(true);
+    try {
+      const card = await postJson(VISIT_CARD_URL, { messages: cardMessages(messages), lang: cardLang });
+      if (cardIsEmpty(card)) addBotMessage(t('card.empty', cardLang));
+      else setMessages((prev) => [...prev, { id: Date.now() + Math.random(), sender: 'bot', text: '', card }]);
+    } catch (error) {
+      console.error('Error:', error);
+      addBotMessage(t('card.failed', cardLang));
+    } finally {
+      setIsTyping(false);
+    }
+  };
+
+  const copyCard = async (msg) => {
+    let result = 'card.copied';
+    try {
+      await navigator.clipboard.writeText(cardToText(msg.card));
+    } catch {
+      result = 'card.copyFailed'; // 권한이 없거나 HTTPS·localhost가 아닐 때
+    }
+    setCopyState((prev) => ({ ...prev, [msg.id]: result }));
   };
 
   // 참고 근거 번호 버튼: 누르면 그 근거 전문을 펼치고, 같은 번호를 다시 누르면 접는다
@@ -473,6 +571,104 @@ function App() {
       />
     ));
 
+  // 진료 준비 카드. 한국어가 아니면 사용자 언어 아래에 한국어를 함께 적어 병원에서 그대로 보여 줄 수 있게 한다
+  const renderCard = (msg) => {
+    const { card } = msg;
+    const both = (r) => (
+      <>
+        {card.lang !== 'ko' && <span lang={card.lang}>{r.text}</span>}
+        <span lang="ko" className="card-ko">{r.ko}</span>
+      </>
+    );
+    return (
+      <section className="message bot-message visit-card" aria-label={t('card.title', card.lang)}>
+        <h2>{cardLabel('card.title', card.lang)}</h2>
+        {card.items.length > 0 && (
+          <>
+            <h3>{cardLabel('card.symptoms', card.lang)}</h3>
+            <dl>
+              {card.items.map((item, i) => (
+                <div key={i}>
+                  <dt>{cardLabel(`card.${item.key}`, card.lang)}</dt>
+                  <dd>{both(item)}</dd>
+                </div>
+              ))}
+            </dl>
+          </>
+        )}
+        {card.questions.length > 0 && (
+          <>
+            <h3>{cardLabel('card.questions', card.lang)}</h3>
+            <ol>
+              {card.questions.map((q, i) => (
+                <li key={i}>{both(q)}</li>
+              ))}
+            </ol>
+          </>
+        )}
+        <p className="card-note" role="note">
+          {t('card.note', card.lang)}
+          {card.lang !== 'ko' && <span lang="ko">{t('card.note', 'ko')}</span>}
+        </p>
+        <button type="button" className="offer-btn" onClick={() => copyCard(msg)}>{t('card.copy', card.lang)}</button>
+        <span className="card-copy-state" role="status">{copyState[msg.id] ? t(copyState[msg.id], card.lang) : ''}</span>
+      </section>
+    );
+  };
+
+  // 답변 평가 버튼 (답변마다)
+  const renderFeedback = (msg) => {
+    const l = msg.contentLang;
+    const rating = ratings[msg.id];
+    const note = rating?.status === 'failed' ? 'feedback.failed'
+      : rating?.status === 'saved' && rating.value !== 'none' ? 'feedback.thanks' : null;
+    return (
+      <div className="feedback" role="group" aria-label={t('feedback.label', l)}>
+        {[['up', '👍'], ['down', '👎']].map(([value, icon]) => (
+          <button
+            key={value}
+            type="button"
+            className={`feedback-btn ${rating?.value === value ? 'active' : ''}`}
+            aria-pressed={rating?.value === value}
+            onClick={() => rate(msg, value)}
+          >
+            <span aria-hidden="true">{icon}</span> {t(`feedback.${value}`, l)}
+          </button>
+        ))}
+        <span className="feedback-note" role="status">{note ? t(note, l) : ''}</span>
+      </div>
+    );
+  };
+
+  // 질문 제안과 카드 버튼은 가장 최근 의학 답변에만 보여 준다
+  const lastAnswerId = messages.findLast((m) => m.extras?.cardSource || m.extras?.feedback)?.id;
+  const hasCardSource = cardMessages(messages).length > 0;
+  const renderNextSteps = (msg) => {
+    if (msg.id !== lastAnswerId) return null;
+    const l = msg.contentLang;
+    return (
+      <>
+        {msg.extras.card && hasCardSource && (
+          <div className="offer-buttons">
+            <button type="button" className="offer-btn" onClick={() => makeCard(l)} disabled={isTyping}>
+              📋 {t('card.make', l)}
+            </button>
+          </div>
+        )}
+        {followups[msg.id] && (
+          <div className="followups" role="group" aria-label={t('followups.title', l)}>
+            <div className="followups-title">{t('followups.title', l)}</div>
+            {followups[msg.id].map((q) => (
+              <button key={q} type="button" lang={l} className="followup-btn" onClick={() => sendMessage(q, true)} disabled={isTyping}>
+                {q}
+              </button>
+            ))}
+          </div>
+        )}
+      </>
+    );
+  };
+
   if (!langChosen) {
     return (
       <div className="chat-container">
@@ -587,6 +783,7 @@ function App() {
       {/* 메시지 출력 영역 */}
       <div
         className="chat-messages"
+        ref={chatRef}
         style={{ fontSize: `${fontSize}px` }}
       >
         {messages.map((msg) => (
@@ -627,6 +824,8 @@ function App() {
                     </div>
                   )}
                   {renderNotices(msg.noticesAfter)}
+                  {msg.card && renderCard(msg)}
+                  {msg.extras?.feedback && renderFeedback(msg)}
                   {msg.hospitalOffers?.length > 0 && (
                     <div className="offer-buttons">
                       {msg.hospitalOffers.map((dept) => (
@@ -694,6 +893,7 @@ function App() {
                       <p className="region-hint">{t('region.hint', lang)}</p>
                     </div>
                   )}
+                  {msg.extras && renderNextSteps(msg)}
                 </div>
               </>
             )}

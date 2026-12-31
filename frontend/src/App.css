@@ -788,3 +788,127 @@ input[type="range"]::-moz-range-thumb {
   font-size: 0.8em;
   color: #666;
 }
+
+/* 답변 평가 */
+.feedback {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: -8px;
+  margin-bottom: 15px;
+  font-size: 0.85em;
+}
+
+.feedback-btn {
+  border: 1px solid #ccd3e0;
+  background: transparent;
+  color: #555;
+  border-radius: 14px;
+  padding: 4px 10px;
+  font-size: inherit;
+  cursor: pointer;
+}
+
+.feedback-btn.active {
+  background: #e4ebf9;
+  border-color: #5478c4;
+  color: #2f4f94;
+  font-weight: bold;
+}
+
+.feedback-note,
+.card-copy-state {
+  color: #666;
+}
+
+/* 이어서 물어볼 질문 */
+.followups {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-bottom: 15px;
+}
+
+.followups-title {
+  font-size: 0.85em;
+  color: #666;
+}
+
+.followup-btn {
+  border: 1px solid #b8c4dc;
+  background: #ffffff;
+  color: #2f4f94;
+  border-radius: 14px;
+  padding: 8px 14px;
+  font-size: 0.95em;
+  text-align: left;
+  cursor: pointer;
+}
+
+.followup-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* 진료 준비 카드 */
+.visit-card {
+  border: 1px solid #5478c4;
+  word-break: keep-all; /* 한국어를 낱말 중간에서 끊지 않는다 */
+  overflow-wrap: anywhere;
+}
+
+.visit-card h2 {
+  margin: 4px 0 8px;
+  font-size: 1.15em;
+}
+
+.visit-card h3 {
+  margin: 14px 0 6px;
+  font-size: 1em;
+}
+
+.visit-card dl {
+  margin: 0;
+}
+
+.visit-card dt {
+  margin-top: 8px;
+  font-size: 0.85em;
+  opacity: 0.75;
+}
+
+.visit-card dd {
+  margin: 0;
+}
+
+.visit-card dd span,
+.visit-card li span,
+.visit-card .card-note span {
+  display: block;
+}
+
+.visit-card ol {
+  margin: 0;
+  padding-left: 1.4em;
+}
+
+.visit-card li {
+  margin-bottom: 8px;
+}
+
+.visit-card .card-ko {
+  font-weight: bold;
+}
+
+.visit-card .card-note {
+  margin: 14px 0 10px;
+  font-size: 0.85em;
+  opacity: 0.8;
+}
+
+.visit-card .card-copy-state {
+  margin-left: 8px;
+  font-size: 0.85em;
+}

@@ -229,3 +229,33 @@ test('지역 검색 결과: 정렬 기준 표시, 거리 없음, 0건 안내 (�
   const emList = formatHospitals({ type: 'emergency', region, sort: 'name', hospitals: res.hospitals }, 'ja');
   assert.ok(emList.startsWith('**서울특별시 강남구 (Gangnam-gu, Seoul)の救急医療機関**'));
 });
+
+// ── 답변 뒤 기능 (2026-12-31): 질문 제안·평가·진료 준비 카드 ──
+test('답변 뒤 기능을 붙이는 조건: 응급·위기·잡담·보류', async () => {
+  const { afterAnswer } = await import('../src/chatHelper.js');
+  const on = (data, show = true) => Object.entries(afterAnswer({ answer: '답', intent: 'medical', emergency: null, ...data }, show))
+    .filter(([, v]) => v).map(([k]) => k).join();
+  assert.equal(on({}), 'followups,feedback,card,cardSource');
+  assert.equal(on({ intent: undefined }), 'followups,feedback,card,cardSource');
+  assert.equal(on({ insufficient: true }), 'feedback,card,cardSource');
+  assert.equal(on({ emergency: { flags: ['E2'] } }), 'feedback,card,cardSource');
+  assert.equal(on({ emergency: { flags: ['E1'] } }), 'feedback,cardSource');
+  assert.equal(on({ emergency: { flags: ['E1'] }, answer: '' }, false), 'cardSource');
+  assert.equal(on({ intent: 'emergency', emergency: { flags: ['E1_MENTAL'] }, answer: '' }, false), '');
+  for (const intent of ['smalltalk', 'off_topic', 'translate']) assert.equal(on({ intent }), '');
+});
+
+test('진료 준비 카드: 직접 쓴 말만 최근 10개, 복사 문구는 두 언어', async () => {
+  const { cardMessages, cardIsEmpty, cardToText } = await import('../src/chatHelper.js');
+  const user = (text, cardSource) => ({ sender: 'user', text, cardSource });
+  assert.deepEqual(cardMessages([user('머리가 아파요', true), user('제안 질문', false), user('안녕'), { sender: 'bot', text: '답', cardSource: true }]), ['머리가 아파요']);
+  assert.equal(cardMessages(Array.from({ length: 12 }, (_, i) => user(String(i), true)))[0], '2');
+  assert.ok(cardIsEmpty({ items: [], questions: [] }));
+  const row = { text: 'I have a headache.', ko: '머리가 아픕니다.' };
+  const card = { lang: 'en', items: [{ key: 'main', ...row }], questions: [row] };
+  const en = cardToText(card);
+  assert.ok(en.includes('- Main symptom / 주요 증상: I have a headache.\n  머리가 아픕니다.'), en);
+  assert.ok(en.includes(t('card.note', 'en')) && en.includes(t('card.note', 'ko')));
+  const ko = cardToText({ ...card, lang: 'ko' });
+  assert.ok(ko.includes('- 주요 증상: 머리가 아픕니다.') && !ko.includes('headache'));
+});

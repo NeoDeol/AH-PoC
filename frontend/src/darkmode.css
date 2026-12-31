@@ -201,3 +201,31 @@ body.dark-mode {
 .chat-container.dark a:hover {
   color: #fde047;
 }
+
+/* 다크모드 답변 평가·질문 제안·진료 준비 카드 */
+.chat-container.dark .feedback-btn {
+  border-color: #555;
+  color: #ccc;
+}
+
+.chat-container.dark .feedback-btn.active {
+  background: #4f6282;
+  border-color: #8aa4d6;
+  color: #ffffff;
+}
+
+.chat-container.dark .feedback-note,
+.chat-container.dark .card-copy-state,
+.chat-container.dark .followups-title {
+  color: #bbb;
+}
+
+.chat-container.dark .followup-btn {
+  background: #2c2c2c;
+  border-color: #5e7399;
+  color: #bfdbfe;
+}
+
+.chat-container.dark .visit-card {
+  border-color: #5e7399;
+}

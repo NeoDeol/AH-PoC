@@ -7,6 +7,9 @@ AH-PoC  FastAPI 서버 (React ↔ Colab 연결)
                            sources[i].evidence_group: "confirmed"(T1·T2·T4~T7) | "case"(T3 개별 증례) — 2026-12-12 추가 필드
                            hospital.departments: 추천 진료과 1~3개 [{department, dept_code, reason}] (관련성 순. 첫 번째 = hospital.department)
                            omitted: 원문과 맞지 않는 수치·약물명이 있어 답변에서 뺀 문장 수 (0이면 필드 없음)
+    POST /api/followups  → {questions} 이어서 물어볼 질문 0~3개. 답변을 보여 준 뒤 따로 부른다 (followups.py)
+    POST /api/visit-card → {lang, items, questions} 진료 준비 카드 (visit_card.py)
+    POST /api/feedback   → {ok} 도움됨/아쉬움 저장. 질문·답변 원문은 받지 않는다 (feedback.py)
     POST /api/hospitals  → find_nearby() 결과 그대로. 좌표(lat, lon) 대신 region {sido, sigungu}로도 검색 (좌표가 있으면 좌표 우선)
 
 실행 (저장소 루트에서)
@@ -53,7 +56,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from pathlib import Path
-from typing import List, Literal, Optional
+from typing import Annotated, List, Literal, Optional
 
 # 루트의 generate.py / search.py 를 import 하기 위해 저장소 루트를 경로에 추가한다.
 # (노트북에서 `import search`로 로드한 것과 같은 모듈 객체를 공유해야 search._index가 보인다)
@@ -82,6 +85,8 @@ logger = logging.getLogger("ah-poc.app")
 # cloudflared 터널은 약 100초 뒤 연결을 끊는다 → 파트별로 응답 대기 시간을 제한한다.
 ANSWER_TIMEOUT = 40  # 답변 생성(검색 + Gemini) 최대 대기(초)
 DEPT_TIMEOUT = 20  # 진료과 추천 최대 대기(초)
+FOLLOWUPS_TIMEOUT = 15  # 이어서 물어볼 질문 최대 대기(초)
+CARD_TIMEOUT = 40  # 진료 준비 카드 최대 대기(초)
 ROUTE_TIMEOUT = 12  # 의도 분류 최대 대기(초). 넘으면 의학 질문으로 보고 원 입력으로 진행
 # (분류 12 + 답변 40 = 52초 < 터널 제한 약 100초)
 
@@ -213,6 +218,26 @@ class HospitalsRequest(BaseModel):
     lon: Optional[float] = Field(default=None, ge=-180, le=180)
     lang: Optional[str] = Field(default=None, max_length=20)  # 안내 문구(message) 언어. 병원 이름·주소는 번역하지 않는다
     region: Optional[RegionPick] = None  # 좌표 대신 지역으로 검색 (좌표가 있으면 좌표 우선)
+
+
+class FollowupsRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    answer: str = Field(min_length=1, max_length=20000)
+    lang: Optional[str] = Field(default=None, max_length=20)  # 답변 언어
+
+
+class VisitCardRequest(BaseModel):
+    # 이 화면에서 사용자가 직접 쓴 증상·질문 (오래된 것 → 최근 순). 저장하지 않는다
+    messages: List[Annotated[str, Field(max_length=2000)]] = Field(min_length=1, max_length=10)
+    lang: Optional[str] = Field(default=None, max_length=20)  # 사용자 언어. 한국어가 아니면 한국어를 함께 적는다
+
+
+class FeedbackRequest(BaseModel):
+    id: str = Field(pattern=r"^[A-Za-z0-9-]{8,64}$")  # 말풍선마다 만든 임의 ID (세션 ID 아님)
+    rating: Literal["up", "down", "none"]  # none: 취소
+    lang: Optional[Literal["ko", "en", "zh", "ja"]] = None
+    intent: Optional[Literal["medical", "followup"]] = None
+    insufficient: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -728,6 +753,49 @@ def chat(req: ChatRequest, request: Request):
         **({"omitted": out["omitted"]} if out.get("omitted") else {}),
         **_lang_kw(lang),  # 한국어가 아니면 "lang": en | zh | ja (한국어 응답 모양은 예전 그대로)
     }
+
+
+@app.post("/api/followups")
+def followups(req: FollowupsRequest):
+    """없어도 되는 기능이라 실패하면 오류 대신 빈 목록을 준다 (화면에는 버튼이 안 나올 뿐이다)."""
+    if generate._client is None:
+        return {"questions": []}
+    from .followups import suggest
+
+    fut = _pool.submit(suggest, req.question, req.answer, req.lang)
+    try:
+        return {"questions": fut.result(timeout=FOLLOWUPS_TIMEOUT)}
+    except Exception as e:  # 시간 초과 포함
+        fut.cancel()
+        _log_error("이어서 물어볼 질문 실패", e)
+        return {"questions": []}
+
+
+@app.post("/api/visit-card")
+def visit_card(req: VisitCardRequest):
+    if generate._client is None:
+        raise HTTPException(status_code=503, detail="not_ready")
+    from .visit_card import build
+
+    fut = _pool.submit(build, req.messages, req.lang)
+    try:
+        return fut.result(timeout=CARD_TIMEOUT)
+    except Exception as e:  # 시간 초과 포함
+        fut.cancel()
+        _log_error("진료 준비 카드 실패", e)
+        raise HTTPException(status_code=502, detail="card_failed")  # 안내 문구는 프론트 i18n card.failed
+
+
+@app.post("/api/feedback")
+def feedback(req: FeedbackRequest):
+    from .feedback import save
+
+    try:
+        save(**req.model_dump())
+    except OSError as e:
+        _log_error("평가 저장 실패", e)
+        raise HTTPException(status_code=500, detail="feedback_failed")
+    return {"ok": True}
 
 
 @app.post("/api/hospitals")

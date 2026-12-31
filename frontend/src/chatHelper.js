@@ -218,3 +218,59 @@ export function formatHospitals(result, lang) {
 
   return `${title}\n\n${items}${notice}`;
 }
+
+// ── 답변 뒤 기능: 이어서 물어볼 질문 · 도움됨/아쉬움 · 진료 준비 카드 ──
+// 말풍선에 무엇을 붙일지 정한다. 의도(intent)가 없는 응답(목업)은 의학 답변으로 본다.
+// - 응급(E1)이면 바로 119·응급실로 가야 하므로 질문 제안과 카드를 붙이지 않는다. 위기(E1_MENTAL) 턴에는 아무것도 붙이지 않는다.
+// - 질문 제안은 응급·상담 안내가 하나도 없고 보류가 아닌 답변에만 붙인다.
+export function afterAnswer(data, showAnswer) {
+  const medical = !data?.intent || data.intent === 'medical' || data.intent === 'followup';
+  const flags = data?.emergency?.flags || [];
+  const crisis = flags.includes('E1_MENTAL');
+  const hasText = Boolean(showAnswer && (data?.answer || '').trim());
+  return {
+    followups: medical && hasText && !data.insufficient && !data.emergency,
+    feedback: medical && hasText && !crisis,
+    card: medical && !crisis && !flags.includes('E1'),
+    // 카드 재료로 쓸 말인지 (응급 턴의 증상은 다음 카드에 필요할 수 있어 남긴다. 위기 표현은 쓰지 않는다)
+    cardSource: medical && !crisis,
+  };
+}
+
+const CARD_MAX_MESSAGES = 10; // 서버 제한과 같다
+
+// 카드 재료: 사용자가 직접 쓴 증상·질문만. 제안 버튼으로 보낸 질문은 환자가 한 말이 아니므로 뺀다.
+export function cardMessages(messages) {
+  return messages
+    .filter((m) => m.sender === 'user' && m.cardSource)
+    .slice(-CARD_MAX_MESSAGES)
+    .map((m) => m.text);
+}
+
+export function cardIsEmpty(card) {
+  return !card?.items?.length && !card?.questions?.length;
+}
+
+// 카드 문구: 한국어가 아니면 "사용자 언어 / 한국어"
+export function cardLabel(key, lang) {
+  const l = normalizeLang(lang) || DEFAULT_LANG;
+  return l === DEFAULT_LANG ? t(key, l) : `${t(key, l)} / ${t(key, DEFAULT_LANG)}`;
+}
+
+// 복사용 일반 텍스트
+export function cardToText(card) {
+  const lang = normalizeLang(card.lang) || DEFAULT_LANG;
+  const both = (r) => (lang === DEFAULT_LANG ? r.ko : `${r.text}\n  ${r.ko}`);
+  const out = [`[${cardLabel('card.title', lang)}]`];
+  if (card.items.length) {
+    out.push('', cardLabel('card.symptoms', lang));
+    card.items.forEach((i) => out.push(`- ${cardLabel(`card.${i.key}`, lang)}: ${both(i)}`));
+  }
+  if (card.questions.length) {
+    out.push('', cardLabel('card.questions', lang));
+    card.questions.forEach((q, n) => out.push(`${n + 1}. ${both(q)}`));
+  }
+  out.push('', t('card.note', lang));
+  if (lang !== DEFAULT_LANG) out.push(t('card.note', DEFAULT_LANG));
+  return out.join('\n');
+}
