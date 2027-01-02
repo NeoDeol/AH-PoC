@@ -43,6 +43,7 @@ import re
 import threading
 import time
 
+import allergy
 import factcheck
 import multilang
 
@@ -118,6 +119,7 @@ SYS_LAB_RULE = """
 
 # 답변의 수치·약물명을 인용한 원문과 대조해, 맞지 않는 문장은 내보내지 않는다 (연구계획서 3절, factcheck.py). False면 끔
 FACT_CHECK = True
+ALLERGY_CHECK = True  # 사용자가 알레르기가 있다고 한 약과 같은 계열을 소개한 문장을 뺀다 (allergy.py)
 
 # 응급 의심 질문(answer(emergency=True))일 때만 SYS_RAG 뒤에 붙는 규칙
 SYS_EMERGENCY_RULE = """
@@ -794,6 +796,18 @@ def answer(question, mode="rag", k=K, emergency=False, lang=None):
                 return _abstain("no_evidence", sources, top, queries, "factcheck removed all", lang=lang)
             text = r.text
 
+    # ③-3 사용자가 약물 알레르기를 말했으면 같은 계열 약을 소개한 문장을 뺀다. 경고가 없으면 넣는다
+    allergy_removed = 0
+    if ALLERGY_CHECK:
+        r = allergy.check(text, question, lang)
+        allergy_removed = r.removed
+        if allergy_removed:
+            _log(f"알레르기 확인: {allergy_removed}문장 제외 ({', '.join(r.classes)})")  # 문장·질문 원문은 남기지 않는다
+            if re.search(r"\[\d", text) and not re.search(r"\[\d", r.text):  # 근거를 인용한 문장이 남지 않음
+                out = _abstain("no_evidence", sources, top, queries, "allergy removed all", lang=lang)
+                return dict(out, answer=f"{r.warning}\n\n{out['answer']}", allergy_removed=allergy_removed)
+        text = r.text
+
     # [1], [2, 3], [2,3,4] 형식 모두 인식
     cited = {
         int(x)
@@ -809,6 +823,7 @@ def answer(question, mode="rag", k=K, emergency=False, lang=None):
         "reason": None,
         "top_score": top,
         "omitted": omitted,  # 원문과 맞지 않아 뺀 문장 수
+        "allergy_removed": allergy_removed,  # 알레르기와 같은 계열 약을 소개해 뺀 문장 수 (화면 안내 문구가 달라 omitted와 따로 센다)
         "queries": queries,  # 실제로 검색한 검색어 (디버깅용, 화면에는 안 나감)
     }
 

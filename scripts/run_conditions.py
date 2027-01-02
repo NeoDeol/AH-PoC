@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-HASH_FILES = ("generate.py", "search.py", "factcheck.py", "backend/emergency.py", "backend/emergency_i18n.py")
+HASH_FILES = ("generate.py", "search.py", "factcheck.py", "allergy.py", "backend/emergency.py", "backend/emergency_i18n.py")
 PROMPT_NAMES = ("SYS_RAG", "SYS_CASE_RULE", "SYS_LAB_RULE", "SYS_EMERGENCY_RULE", "SYS_LANG_RULE", "SYS_LLM", "SYS_QUERY",
                 "SYS_ROUTE", "SYS_ROUTE_LANG", "SYS_MCQ")
 

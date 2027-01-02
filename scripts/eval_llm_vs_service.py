@@ -223,7 +223,7 @@ class Runner:
 def signature(generate, conds, seed, n_case_docs, skip=0):
     """이어하기 때 같은 조건인지 확인하는 값"""
     files = run_conditions.file_hashes()
-    return {"files": {k: files[k] for k in ("generate.py", "search.py", "factcheck.py")},
+    return {"files": {k: files[k] for k in ("generate.py", "search.py", "factcheck.py", "allergy.py")},
             "prompt_hash": run_conditions.prompt_hash(generate), "conds": conds, "seed": seed, "case_docs": n_case_docs,
             "skip": skip}
 
