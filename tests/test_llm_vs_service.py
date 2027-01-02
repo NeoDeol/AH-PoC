@@ -120,6 +120,8 @@ class EndToEnd(unittest.TestCase):
         self.assertNotIn("999mg", rag["answer"])  # 원문 대조까지 거친 실제 서비스 답
         self.assertEqual(rag["omitted"], 1)
         self.assertTrue(done[("prof:103", f"rag:{LITE}")]["abstained"])
+        self.assertEqual(done[("prof:103", f"rag:{LITE}")]["detail"], "expansion NONE")  # 보류 원인을 남긴다
+        self.assertIn("서비스가 보류한 이유: expansion NONE 1개", text)
         self.assertEqual(len(g.judged()), 11)  # 12개 답 중 보류 1개는 심판을 부르지 않는다
         for p in g.judged():
             self.assertIn("기준답안", p)
@@ -169,6 +171,17 @@ class EndToEnd(unittest.TestCase):
         with mock.patch.object(generate, "SYS_MCQ", generate.SYS_MCQ + " 바뀜"):
             code, _ = run(g, self.out, "mcq", "--n", "2")
         self.assertIn("prompt_hash", str(code))
+        self.assertEqual(g.calls, [])
+
+    def test_skip_uses_only_new_questions(self):
+        run(FakeGemini(), self.out / "a", "open", "--n", "4")
+        code, text = run(FakeGemini(), self.out / "b", "open", "--n", "4", "--skip", "4")
+        self.assertEqual(code, 0, text)
+        a, b = ({k for k, _ in ev.load_done(self.out / d / "open.jsonl")} for d in "ab")
+        self.assertEqual((len(a), len(b), a & b), (4, 2, set()))
+        g = FakeGemini()
+        self.assertIn("skip", str(run(g, self.out / "a", "open", "--n", "4", "--skip", "4")[0]))  # 같은 폴더에 섞지 않는다
+        self.assertIn("문항이 없습니다", str(run(g, self.out / "c", "open", "--skip", "6")[0]))
         self.assertEqual(g.calls, [])
 
     def test_dry_run_budget_and_repo_path(self):

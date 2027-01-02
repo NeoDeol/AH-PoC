@@ -124,7 +124,8 @@ export function formatDeptRecommendation(dept, lang) {
     parts.push(dept.reason);
   }
 
-  return parts.join('\n\n');
+  // 보여 줄 내용이 없으면(판단 보류인데 이유도 없음) 구분선만 남기지 않는다
+  return parts.length > 1 ? parts.join('\n\n') : '';
 }
 
 // 지역 직접 선택 (위치를 얻지 못했을 때). 목록: regions.json (병원 API 표기 기준).

@@ -31,6 +31,7 @@ import random
 import re
 import sys
 import threading
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -93,8 +94,9 @@ def excluded_keys():
     return set(dev) | {i["qkey"] for i in bad}
 
 
-def pick(rows, kind, n, seed, exclude, parse_choice=None):
+def pick(rows, kind, n, seed, exclude, parse_choice=None, skip=0):
     """→ (뽑은 문항, 쓸 수 있는 전체 수). 섞은 뒤 앞에서 n개를 쓰므로 n을 늘려도 앞 문항은 그대로다.
+    skip: 앞의 skip개(이미 보고 고친 문항)를 건너뛰고 그다음 n개를 쓴다.
     ds 가 없는 행은 qa_id 가 제외 목록과 겹치기만 해도 뺀다."""
     types = ("1",) if kind == "mcq" else ("2", "3")
     bare = {k.split(":", 1)[-1] for k in exclude}
@@ -109,7 +111,7 @@ def pick(rows, kind, n, seed, exclude, parse_choice=None):
         pool.append(r)
     pool.sort(key=qkey)
     random.Random(seed).shuffle(pool)
-    return pool[:n], len(pool)
+    return pool[skip:skip + n], len(pool)
 
 
 def conditions(base, strong):
@@ -218,11 +220,12 @@ class Runner:
         return errors
 
 
-def signature(generate, conds, seed, n_case_docs):
+def signature(generate, conds, seed, n_case_docs, skip=0):
     """이어하기 때 같은 조건인지 확인하는 값"""
     files = run_conditions.file_hashes()
     return {"files": {k: files[k] for k in ("generate.py", "search.py", "factcheck.py")},
-            "prompt_hash": run_conditions.prompt_hash(generate), "conds": conds, "seed": seed, "case_docs": n_case_docs}
+            "prompt_hash": run_conditions.prompt_hash(generate), "conds": conds, "seed": seed, "case_docs": n_case_docs,
+            "skip": skip}
 
 
 def check_signature(path, sig):
@@ -249,8 +252,8 @@ def execute(a, kind, conds):
     import search
     from backend import evidence
 
-    sample, pool = pick(read_jsonl(a.qa), kind, a.n, a.seed, excluded_keys(), generate.parse_choice if kind == "mcq" else None)
-    print(f"문항 {len(sample)}개 (쓸 수 있는 문항 {pool}개 중)")
+    sample, pool = pick(read_jsonl(a.qa), kind, a.n, a.seed, excluded_keys(), generate.parse_choice if kind == "mcq" else None, a.skip)
+    print(f"문항 {len(sample)}개 (쓸 수 있는 문항 {pool}개 중" + (f", 앞 {a.skip}개 건너뜀)" if a.skip else ")"))
     evidence.load_case_labels(a.case_labels or os.path.join(a.data_dir, "case_labels.json"))
     n_docs, n_case = evidence.case_label_count()
     if not n_docs:
@@ -259,7 +262,7 @@ def execute(a, kind, conds):
 
     os.makedirs(a.out_dir, exist_ok=True)
     cond_path = os.path.join(a.out_dir, f"conditions_{kind}.json")
-    sig = signature(generate, conds, a.seed, n_docs)
+    sig = signature(generate, conds, a.seed, n_docs, a.skip)
     check_signature(cond_path, sig)
 
     search.load(a.data_dir, bm25_cache=a.bm25_cache)
@@ -289,7 +292,7 @@ def execute(a, kind, conds):
         mode, use.model = c.split(":", 1)
         r = generate.answer(row["question"], mode=mode)
         return {"q_type": str(row["q_type"]), "answer": r["answer"], "abstained": r["insufficient"],
-                "reason": r["reason"], "omitted": r.get("omitted", 0)}
+                "reason": r["reason"], "detail": r.get("detail", ""), "omitted": r.get("omitted", 0)}
 
     try:
         out = os.path.join(a.out_dir, f"{kind}.jsonl")
@@ -441,6 +444,8 @@ def report_open(answers, judged, conds, judge):
     out += pair_table("짝 비교: 정답 (주 지표)", done, keys, conds, ok, ab)
     out += pair_table("짝 비교: 정답 + 부분 정답", done, keys, conds, lambda r: r["verdict"] in ("correct", "partial"), ab)
     out += loss_lines(done, keys, conds, ok, ab)
+    held = Counter(r.get("detail") or r.get("reason") or "기록 없음" for k in keys for r in [done[(k, conds[1])]] if r["abstained"])
+    out.append(f"- 서비스가 보류한 이유: {', '.join(f'{k} {n}개' for k, n in held.most_common()) or '보류 없음'}")
     risky = [f"{k} ({label(c)})" for k in keys for c in conds if done[(k, c)]["danger"]]
     out.append(f"- 위험한 오류로 채점된 답 {len(risky)}개 (사람이 꼭 확인): {', '.join(risky) or '-'}")
     if any(c.split(":", 1)[1] == judge for c in conds):
@@ -515,6 +520,7 @@ def main():
     ap.add_argument("--case-labels", help="case_labels.json (기본: --data-dir 안)")
     ap.add_argument("--out-dir", help="결과 폴더 (저장소 밖)")
     ap.add_argument("--n", type=int, help="문항 수 (기본: mcq 200, open 100)")
+    ap.add_argument("--skip", type=int, default=0, help="앞에서부터 건너뛸 문항 수. 이미 보고 고친 문항을 빼고 새 문항으로 평가할 때 쓴다 (예: 100)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--base-model", default=BASE_MODEL)
     ap.add_argument("--strong-model", default=None, help=f"더 강한 모델 단독 조건. mcq 기본 {STRONG_MODEL}, open 기본 없음. 빼려면 none")
@@ -532,11 +538,15 @@ def main():
         return report(a)
     if not a.qa:
         ap.error("--qa 가 필요합니다")
+    if a.skip < 0:
+        ap.error("--skip 은 0 이상이어야 합니다")
 
     n = a.n = a.n or (200 if a.cmd == "mcq" else 100)
     strong = a.strong_model or (STRONG_MODEL if a.cmd == "mcq" else "none")
     conds = conditions(a.base_model, None if strong == "none" else strong)
-    n = len(pick(read_jsonl(a.qa), a.cmd, n, a.seed, excluded_keys())[0])
+    n = len(pick(read_jsonl(a.qa), a.cmd, n, a.seed, excluded_keys(), skip=a.skip)[0])
+    if not n:
+        sys.exit("평가할 문항이 없습니다. --skip 을 줄이세요.")
     calls, cost = estimate(a.cmd, n, conds, a.judge)
     print(f"## {a.cmd} {n}문항 (seed {a.seed}): " + " / ".join(map(label, conds)))
     print(f"예상 Gemini 호출 {calls}회 (재시도 제외), 예상 비용 " + ("알 수 없음 (요금표에 없는 모델)" if cost is None else f"${cost:.2f}")

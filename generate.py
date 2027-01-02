@@ -78,8 +78,11 @@ SYS_RAG = f"""당신은 일반인에게 의학 정보를 설명하는 도우미�
 규칙:
 1. 아래 [자료]에 있는 내용만 근거로 답합니다. 자료에 없는 내용은 추측하지 않습니다.
 2. 근거로 쓴 문장 끝에 자료 번호를 [1], [2]처럼 붙입니다.
-3. 자료가 질문의 일부에만 해당하면 그 부분만 답하고, 자료로 확인되지 않는 부분은 확인되지 않는다고 밝힙니다.
-   질문이 묻는 것(증상, 원인, 치료 등)에 자료가 직접 답하지 않으면 다른 내용으로 대신 채우지 않습니다.
+3. 자료로 답할 수 있는 내용이 있으면 첫 문장에서 그 답부터 말합니다. "확인할 수 없습니다"로 시작하지 않습니다.
+   질문과 똑같은 사례나 문장이 없어도, 자료에 나온 특징·검사·치료가 질문과 맞으면 그 내용으로 답합니다.
+   환자 사례를 주고 진단을 물으면, 자료로 뒷받침되는 병을 "~일 수 있습니다"처럼 가능성으로 제시합니다.
+   자료가 질문의 일부에만 해당하면 그 부분만 답하고, 확인되지 않는 부분은 마지막에 한 번만 짧게 밝힙니다.
+   질문이 묻는 것(증상, 원인, 치료 등)에 자료가 답하지 않으면 다른 내용으로 대신 채우지 않습니다.
    자료로 답할 수 있는 내용이 전혀 없으면 다른 말 없이 정확히 "{INSUFFICIENT}"라고 답합니다.
 4. 사용자가 증상을 말하면 특정 병으로 단정하지 않습니다. 자료에 나온 원인을 "~일 수 있습니다"처럼 가능성으로 설명하고,
    병명 하나만 있는 것처럼 말하지 않습니다.
@@ -615,17 +618,45 @@ def route(message, history=None, lang=None):
 # ---------------------------------------------------------------------------
 # 답변 생성
 # ---------------------------------------------------------------------------
+_CITATION = re.compile(r"\s*\[\d[\d,\s\-–~]*\](?:\s*,(?=\s*\[\d))?")
+# "제공된 자료에서 …에 관한 내용을 확인할 수 없습니다"처럼 자료에 답이 없다고만 하는 문장.
+# 연구 결과("자료에 따르면 … 차이는 확인되지 않았습니다")와 헷갈리지 않게 문장의 시작과 끝을 모두 본다.
+_NO_ANSWER = re.compile(
+    r"(?:(?:제공된|제시된|주어진)\s*)?자료(?:에서는?|에는?|로는?|만으로는?)\s.*"
+    r"(?:(?:확인할|찾을|답할|답변할|알)\s*수\s*없습니다"
+    r"|(?:내용|정보|설명|언급)[이은가는]?\s*(?:없습니다|(?:확인되지|포함되어 있지|나와 있지)\s*않습니다))"
+)
+_PARTIAL = re.compile(r"(?:지만|으나|는데|며|고),?\s|다만")  # 한 문장 안에서 일부를 답했을 수 있다
+_SEE_DOCTOR = re.compile(r"(?:진료|의료진|전문의|병원|상담).*(?:바랍니다|권장합니다|권합니다|좋습니다|세요|십시오)")
+
+
+def _only_no_answer(text):
+    """인용 번호를 뺀 모든 문장이 '자료에 답이 없다'는 말(+ 진료 권유)뿐인지. 119·응급실 안내가 있으면 아니다."""
+    found = False
+    for s in re.split(r"(?<=[.!?])\s+|\n+", text.strip()):
+        s = s.strip().rstrip(".!? ")
+        if not s:
+            continue
+        if _NO_ANSWER.fullmatch(s) and not _PARTIAL.search(s):
+            found = True
+        elif not _SEE_DOCTOR.search(s) or re.search(r"119|응급", s):
+            return False
+    return found
+
+
 def is_insufficient(text):
     """Gemini 답변이 '근거 부족 보류'인지.
-    고정 문구가 있고 인용 번호가 하나도 없을 때만 보류로 본다
-    (일부만 답하고 나머지를 "확인할 수 없습니다"라고 밝힌 답변은 보류가 아니다)."""
+    - 고정 문구가 있고 인용 번호가 하나도 없으면 보류
+    - 답변 전체가 자료에 답이 없다는 말뿐이면 인용 번호가 붙어 있어도 보류 ("… 확인할 수 없습니다 [1-10]")
+    일부만 답하고 나머지를 "확인할 수 없습니다"라고 밝힌 답변은 보류가 아니다."""
     text = text or ""
-    if re.search(r"\[\d", text):
-        return False
-    if INSUFFICIENT.rstrip(".") in text:
+    if not re.search(r"\[\d", text) and INSUFFICIENT.rstrip(".") in text:
+        return True
+    text = _CITATION.sub("", text)
+    if _only_no_answer(text):
         return True
     # 다국어 답변에서 모델이 보류 문구를 번역해 버린 경우 (프롬프트는 한국어 문구 그대로 내라고 지시한다).
-    # 인용 번호가 없고 문장 전체가 이 문구 하나일 때만 보류로 본다.
+    # 인용 번호를 뺀 답변 전체가 이 문구 하나일 때만 보류로 본다.
     t = text.strip().strip("\"'「」“”").rstrip(".。!！ ").lower()
     return t in _INSUFFICIENT_I18N
 
@@ -755,7 +786,7 @@ def answer(question, mode="rag", k=K, emergency=False, lang=None):
         omitted = r.removed
         if omitted:
             _log(f"원문 대조: {omitted}문장 제외 ({', '.join(r.kinds)})")  # 문장 원문은 남기지 않는다
-            if not r.text or (re.search(r"\[\d", text) and not re.search(r"\[\d", r.text)):
+            if not r.text or (re.search(r"\[\d", text) and not re.search(r"\[\d", r.text)) or is_insufficient(r.text):
                 return _abstain("no_evidence", sources, top, queries, "factcheck removed all", lang=lang)
             text = r.text
 

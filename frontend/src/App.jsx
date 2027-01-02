@@ -219,11 +219,12 @@ function App() {
       const data = await response.json();
 
       const insufficient = Boolean(data.insufficient);
-      // 이전 답변을 번역한 말풍선은 진료과·근거 안내 문구도 번역한 언어로 보여 준다
-      const bubbleLang = data.intent === 'translate' ? normalizeLang(data.lang) || 'ko' : lang;
+      // 말풍선 안의 근거·진료과·병원 안내 문구는 화면 언어가 아니라 답변 언어로 보여 준다
+      // (서버가 한국어일 때는 lang을 보내지 않는다)
+      const bubbleLang = normalizeLang(data.lang) || 'ko';
       // 목업 모드: 답변·근거·진료과 모두 Gemini가 만든 예시라는 안내를 붙인다
       const deptText =
-        formatDeptRecommendation(data.hospital, bubbleLang) + (USE_MOCK ? t('app.mockNotice', lang) : '');
+        formatDeptRecommendation(data.hospital, bubbleLang) + (USE_MOCK ? t('app.mockNotice', bubbleLang) : '');
       // 응급 안내는 본문과 따로 그린다 (E1·E1_MENTAL·E2는 앞, MENTAL_INFO는 뒤)
       const { before: noticesBefore, after: noticesAfterAll } = splitNotices(data.emergency);
       // 위기 판정 이후에는 상담 번호를 입력창 위 고정 안내로 보여 주고, 말풍선의 같은 안내는 뺀다.
@@ -249,10 +250,8 @@ function App() {
           feedback: { id: newSessionId(), intent: data.intent || null, insufficient }, // 평가용 임의 ID (세션 ID와 무관)
           sender: 'bot',
           text: botText,
-          // 답변·안내 문구의 언어 (서버가 한국어일 때는 lang을 보내지 않는다)
-          contentLang: normalizeLang(data.lang) || 'ko',
           tailText,
-          uiLang: data.intent === 'translate' ? bubbleLang : null,
+          uiLang: bubbleLang, // 답변·안내 문구의 언어. 이어지는 병원 검색 안내도 이 언어를 쓴다
           noticesBefore,
           noticesAfter,
           sources: showAnswer ? citedSourceList(insufficient, data.sources, bubbleLang) : [],
@@ -280,10 +279,11 @@ function App() {
     }
   };
 
-  const addBotMessage = (text) => {
+  // uiLang: 문구의 언어 (생략하면 화면 언어)
+  const addBotMessage = (text, uiLang) => {
     setMessages((prev) => [
       ...prev,
-      { id: Date.now() + Math.random(), sender: 'bot', text },
+      { id: Date.now() + Math.random(), sender: 'bot', text, uiLang },
     ]);
   };
 
@@ -307,7 +307,7 @@ function App() {
     const next = before?.value === value ? 'none' : value;
     setRatings((prev) => ({ ...prev, [msg.id]: { value: next, status: 'saving' } }));
     try {
-      await postJson(FEEDBACK_URL, { ...msg.feedback, rating: next, lang: msg.contentLang });
+      await postJson(FEEDBACK_URL, { ...msg.feedback, rating: next, lang: msg.uiLang });
       setRatings((prev) => ({ ...prev, [msg.id]: { value: next, status: 'saved' } }));
     } catch (error) {
       console.warn('평가 저장 오류:', error.message);
@@ -356,16 +356,17 @@ function App() {
   };
 
   // "근처 병원 추천받기" 버튼 응답 처리. offers: 누르기 전의 버튼 목록, dept: 누른 진료과 (거절이면 null)
-  const handleHospitalOffer = async (msgId, offers, dept, multi) => {
+  // msgLang: 버튼이 달린 말풍선의 언어
+  const handleHospitalOffer = async (msgId, offers, dept, multi, msgLang) => {
     if (isTyping) return;
 
     // 누른 버튼은 숨긴다. 복수 진료과면 다른 진료과 버튼은 남기고, 거절하면 모두 숨긴다
     setHospitalOffers(msgId, dept ? offers.filter((d) => d !== dept) : []);
 
-    let answerText = t('user.decline', lang);
-    if (dept?.needs_emergency) answerText = t('user.findEmergency', lang);
-    else if (dept && multi) answerText = t('offer.dept', lang, { dept: deptName(dept.department, lang) });
-    else if (dept) answerText = t('user.findHospital', lang);
+    let answerText = t('user.decline', msgLang);
+    if (dept?.needs_emergency) answerText = t('user.findEmergency', msgLang);
+    else if (dept && multi) answerText = t('offer.dept', msgLang, { dept: deptName(dept.department, msgLang) });
+    else if (dept) answerText = t('user.findHospital', msgLang);
 
     setMessages((prev) => [
       ...prev,
@@ -373,7 +374,7 @@ function App() {
     ]);
 
     if (!dept) {
-      addBotMessage(t('bot.declined', lang));
+      addBotMessage(t('bot.declined', msgLang), msgLang);
       return;
     }
 
@@ -382,7 +383,7 @@ function App() {
     try {
       // 이 시점에 처음으로 위치 허용 팝업이 뜬다
       if (!locationRef.current) {
-        const location = await getUserLocation(lang);
+        const location = await getUserLocation(msgLang);
 
         if (location.error) {
           // 오류 안내 대신 지역 선택(시·도 → 시·군·구)을 보여 준다. 고른 지역은 이 화면 상태에만 두고 저장하지 않는다.
@@ -393,7 +394,8 @@ function App() {
             {
               id: Date.now() + Math.random(),
               sender: 'bot',
-              text: t('region.prompt', lang) + (dept.needs_emergency ? t('hospital.call119', lang) : ''),
+              text: t('region.prompt', msgLang) + (dept.needs_emergency ? t('hospital.call119', msgLang) : ''),
+              uiLang: msgLang,
               regionPick: { dept, sido: '', sigungu: '', done: false },
             },
           ]);
@@ -404,12 +406,13 @@ function App() {
         locationRef.current = location;
       }
 
-      await fetchHospitals(dept, { lat: locationRef.current.lat, lon: locationRef.current.lon });
+      await fetchHospitals(dept, { lat: locationRef.current.lat, lon: locationRef.current.lon }, msgLang);
     } catch (error) {
       console.error('Error:', error);
       addBotMessage(
-        (error.userMessage || t('hospital.errorLoad', lang, { error: error.message })) +
-          (dept.needs_emergency ? t('hospital.call119', lang) : '')
+        (error.userMessage || t('hospital.errorLoad', msgLang, { error: error.message })) +
+          (dept.needs_emergency ? t('hospital.call119', msgLang) : ''),
+        msgLang
       );
     } finally {
       setIsTyping(false);
@@ -417,14 +420,14 @@ function App() {
   };
 
   // 병원 검색 API 호출 → 결과 말풍선. where: { lat, lon } 또는 { region: { sido, sigungu } }
-  const fetchHospitals = async (dept, where) => {
+  const fetchHospitals = async (dept, where, msgLang) => {
     const response = await fetch(HOSPITALS_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         ...dept,
         ...where,
-        lang, // 안내 문구(message) 언어. 진료과(department)는 한국어 코드값 그대로 보낸다
+        lang: msgLang, // 안내 문구(message) 언어. 진료과(department)는 한국어 코드값 그대로 보낸다
       }),
     });
     if (!response.ok) {
@@ -442,7 +445,7 @@ function App() {
     }
     const result = await response.json();
 
-    addBotMessage(formatHospitals(result, lang));
+    addBotMessage(formatHospitals(result, msgLang), msgLang);
   };
 
   // 지역 선택 상자 값 변경 (시·도를 바꾸면 시·군·구는 비운다)
@@ -455,23 +458,26 @@ function App() {
   // "이 지역에서 찾기": 좌표 없이 지역으로 검색한다
   const handleRegionSearch = async (msgId) => {
     if (isTyping) return;
-    const pick = messages.find((m) => m.id === msgId)?.regionPick;
+    const msg = messages.find((m) => m.id === msgId);
+    const pick = msg?.regionPick;
     if (!pick || !regionReady(pick.sido, pick.sigungu)) return;
+    const msgLang = msg.uiLang || lang;
     const region = { sido: pick.sido, sigungu: sigunguList(pick.sido).length ? pick.sigungu : '' };
 
     updateRegionPick(msgId, { done: true });
     setMessages((prev) => [
       ...prev,
-      { id: Date.now(), sender: 'user', text: t('region.userPicked', lang, { region: regionDisplay(region, lang) }) },
+      { id: Date.now(), sender: 'user', text: t('region.userPicked', msgLang, { region: regionDisplay(region, msgLang) }) },
     ]);
     setIsTyping(true);
     try {
-      await fetchHospitals(pick.dept, { region });
+      await fetchHospitals(pick.dept, { region }, msgLang);
     } catch (error) {
       console.error('Error:', error);
       addBotMessage(
-        (error.userMessage || t('hospital.errorLoad', lang, { error: error.message })) +
-          (pick.dept.needs_emergency ? t('hospital.call119', lang) : '')
+        (error.userMessage || t('hospital.errorLoad', msgLang, { error: error.message })) +
+          (pick.dept.needs_emergency ? t('hospital.call119', msgLang) : ''),
+        msgLang
       );
       updateRegionPick(msgId, { done: false }); // 다시 시도할 수 있게
     } finally {
@@ -549,7 +555,7 @@ function App() {
               </strong>{' '}
               <span className="source-src">({open.src})</span>
             </div>
-            <div className="source-text">{open.text || t('sources.noText', lang)}</div>
+            <div className="source-text">{open.text || t('sources.noText', msg.uiLang || lang)}</div>
           </div>
         )}
       </div>
@@ -618,7 +624,7 @@ function App() {
 
   // 답변 평가 버튼 (답변마다)
   const renderFeedback = (msg) => {
-    const l = msg.contentLang;
+    const l = msg.uiLang;
     const rating = ratings[msg.id];
     const note = rating?.status === 'failed' ? 'feedback.failed'
       : rating?.status === 'saved' && rating.value !== 'none' ? 'feedback.thanks' : null;
@@ -645,7 +651,7 @@ function App() {
   const hasCardSource = cardMessages(messages).length > 0;
   const renderNextSteps = (msg) => {
     if (msg.id !== lastAnswerId) return null;
-    const l = msg.contentLang;
+    const l = msg.uiLang;
     return (
       <>
         {msg.extras.card && hasCardSource && (
@@ -807,7 +813,7 @@ function App() {
                       {(msgText(msg) || '').trim() && (
                         <div
                           className="markdown"
-                          lang={msg.contentLang}
+                          lang={msg.uiLang}
                           dangerouslySetInnerHTML={renderMarkdown(msgText(msg))}
                         />
                       )}
@@ -818,6 +824,7 @@ function App() {
                       {(msg.tailText || '').trim() && (
                         <div
                           className="markdown"
+                          lang={msg.uiLang}
                           dangerouslySetInnerHTML={renderMarkdown(msg.tailText)}
                         />
                       )}
@@ -832,7 +839,7 @@ function App() {
                         <button
                           key={dept.department}
                           className="offer-btn primary"
-                          onClick={() => handleHospitalOffer(msg.id, msg.hospitalOffers, dept, msg.multiDept)}
+                          onClick={() => handleHospitalOffer(msg.id, msg.hospitalOffers, dept, msg.multiDept, msg.uiLang || lang)}
                           disabled={isTyping}
                         >
                           {dept.needs_emergency
@@ -844,7 +851,7 @@ function App() {
                       ))}
                       <button
                         className="offer-btn"
-                        onClick={() => handleHospitalOffer(msg.id, msg.hospitalOffers, null)}
+                        onClick={() => handleHospitalOffer(msg.id, msg.hospitalOffers, null, false, msg.uiLang || lang)}
                         disabled={isTyping}
                       >
                         {t('offer.no', msg.uiLang || lang)}
@@ -852,32 +859,32 @@ function App() {
                     </div>
                   )}
                   {msg.regionPick && !msg.regionPick.done && (
-                    <div className="region-picker" role="group" aria-label={t('region.prompt', lang)}>
+                    <div className="region-picker" role="group" aria-label={t('region.prompt', msg.uiLang || lang)}>
                       <label>
-                        <span>{t('region.sido', lang)}</span>
+                        <span>{t('region.sido', msg.uiLang || lang)}</span>
                         <select
                           value={msg.regionPick.sido}
                           onChange={(e) => updateRegionPick(msg.id, { sido: e.target.value, sigungu: '' })}
                         >
-                          <option value="">{t('region.choose', lang)}</option>
+                          <option value="">{t('region.choose', msg.uiLang || lang)}</option>
                           {REGION_LIST.map((r) => (
                             <option key={r.ko} value={r.ko}>
-                              {regionName(r, lang)}
+                              {regionName(r, msg.uiLang || lang)}
                             </option>
                           ))}
                         </select>
                       </label>
                       {sigunguList(msg.regionPick.sido).length > 0 && (
                         <label>
-                          <span>{t('region.sigungu', lang)}</span>
+                          <span>{t('region.sigungu', msg.uiLang || lang)}</span>
                           <select
                             value={msg.regionPick.sigungu}
                             onChange={(e) => updateRegionPick(msg.id, { sigungu: e.target.value })}
                           >
-                            <option value="">{t('region.choose', lang)}</option>
+                            <option value="">{t('region.choose', msg.uiLang || lang)}</option>
                             {sigunguList(msg.regionPick.sido).map((g) => (
                               <option key={g.ko} value={g.ko}>
-                                {regionName(g, lang)}
+                                {regionName(g, msg.uiLang || lang)}
                               </option>
                             ))}
                           </select>
@@ -888,9 +895,9 @@ function App() {
                         onClick={() => handleRegionSearch(msg.id)}
                         disabled={isTyping || !regionReady(msg.regionPick.sido, msg.regionPick.sigungu)}
                       >
-                        {t('region.search', lang)}
+                        {t('region.search', msg.uiLang || lang)}
                       </button>
-                      <p className="region-hint">{t('region.hint', lang)}</p>
+                      <p className="region-hint">{t('region.hint', msg.uiLang || lang)}</p>
                     </div>
                   )}
                   {msg.extras && renderNextSteps(msg)}

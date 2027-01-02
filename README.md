@@ -92,6 +92,8 @@ ARGS = f"--qa /content/data/validation_qa.jsonl --data-dir /content/data --bm25-
 !python scripts/eval_llm_vs_service.py open --n 100 {ARGS}
 # 3. 문항을 늘릴 때: --n 만 키운다 (앞의 200문항은 재사용)
 !python scripts/eval_llm_vs_service.py mcq --n 800 {ARGS}
+# 4. 코드를 고친 뒤 새 문항으로 평가할 때: 이미 본 앞 100문항을 건너뛴다 (새 --out-dir 필수. 나중에 쓴 값이 앞의 값을 덮는다)
+!python scripts/eval_llm_vs_service.py open --n 100 --skip 100 {ARGS} --out-dir {D}/llm_vs_service_v2
 ```
 
 - 결과 폴더의 `report.md`가 요약이고(문항 번호와 수치만), `review.csv`는 사람이 확인할 문항이다. `review.csv`와 `open.jsonl`에는 질문·답변 원문이 있으니 저장소에 올리지 않는다.

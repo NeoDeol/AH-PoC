@@ -254,7 +254,8 @@ class GenerateLanguage(GenerateBase):
         self.assertTrue(generate.is_insufficient("提供された資料からは確認できません。"))
         self.assertTrue(generate.is_insufficient("无法从所提供的资料中确认。"))
         # 인용이 있거나 다른 말이 섞이면 보류가 아니다
-        self.assertFalse(generate.is_insufficient("This cannot be confirmed from the provided materials [1]."))
+        # 인용 번호가 붙어도 답변 전체가 이 문구뿐이면 보류 (2027-01-03 숨은 보류 수정)
+        self.assertTrue(generate.is_insufficient("This cannot be confirmed from the provided materials [1]."))
         self.assertFalse(generate.is_insufficient("Fever is common. This cannot be confirmed from the provided materials."))
 
     def test_route_smalltalk_and_off_topic_localized(self):

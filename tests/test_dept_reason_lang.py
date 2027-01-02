@@ -45,3 +45,42 @@ def test_recommend_dept_returns_localized_reason(rd):
     assert out["reason"] == "建议前往神经科就诊。"
     prompt = gc.call_args.kwargs["contents"]
     assert "한글을 한 글자도 섞지 마세요" in prompt
+
+
+# Gemini가 언어 지시를 어기고 이유를 한국어로 쓴 경우 (실제 화면: "発열과 두통 증상이 있어 전반적인 内科적 진료와 …")
+KO_REASON = "발열과 두통 증상이 있어 전반적인 내과적 진료와 진단이 필요합니다."
+JA_REASON = "発熱と頭痛の症状があるため、内科での診察が必要です。"
+
+
+def _run(rd, *replies, lang="ja"):
+    replies = [r if isinstance(r, Exception) else SimpleNamespace(text=json.dumps(r, ensure_ascii=False)) for r in replies]
+    with mock.patch.object(rd.client.models, "generate_content", side_effect=replies) as gc:
+        return rd.recommend_dept("頭が痛くて熱があります", lang=lang), gc
+
+
+def _first(reason):
+    return {"departments": [{"department": "내과", "reason": reason}], "needs_emergency": False}
+
+
+def test_wrong_language_reason_is_rewritten(rd):
+    out, gc = _run(rd, _first(KO_REASON), [JA_REASON])
+    assert out["reason"] == out["departments"][0]["reason"] == JA_REASON
+    assert KO_REASON in gc.call_args.kwargs["contents"]  # 진료과 이름만 바뀐 문장이 아니라 원래 문장을 옮긴다
+
+
+@pytest.mark.parametrize("second", [["発열과 内科적 진료"], [], RuntimeError("down")])
+def test_reason_dropped_when_rewrite_fails(rd, second):
+    out, _ = _run(rd, _first(KO_REASON), second)
+    assert (out["department"], out["dept_code"], out["reason"]) == ("내과", "D001", "")
+
+
+def test_no_extra_call_when_language_is_right(rd):
+    assert _run(rd, _first(JA_REASON))[1].call_count == 1
+    out, gc = _run(rd, _first(KO_REASON), lang=None)
+    assert gc.call_count == 1 and out["reason"] == KO_REASON
+
+
+def test_no_rewrite_when_out_of_time(rd):
+    with mock.patch.object(rd, "REWRITE_DEADLINE", 0):
+        out, gc = _run(rd, _first(KO_REASON))
+    assert gc.call_count == 1 and out["reason"] == ""
